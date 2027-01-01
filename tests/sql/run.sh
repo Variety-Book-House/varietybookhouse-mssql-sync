@@ -130,7 +130,8 @@ cleanup() {
   sa_query master "
     IF DB_ID(N'$DB') IS NOT NULL BEGIN ALTER DATABASE [$DB] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$DB]; END
     IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'vbh_sync') DROP LOGIN vbh_sync;
-    IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'vbh_test_billing') DROP LOGIN vbh_test_billing;" >/dev/null 2>&1
+    IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'vbh_test_billing') DROP LOGIN vbh_test_billing;
+    IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'vbh_reader') DROP LOGIN vbh_reader;" >/dev/null 2>&1
   docker exec "$CONTAINER" rm -rf "$RDIR" >/dev/null 2>&1
   rm -rf "$WORK"
   return $rc
@@ -143,7 +144,8 @@ echo "== 0. fresh scratch database $DB (restored from backup; the VBH database i
 sa_query master "
   IF DB_ID(N'$DB') IS NOT NULL BEGIN ALTER DATABASE [$DB] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$DB]; END
   IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'vbh_sync') DROP LOGIN vbh_sync;
-  IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'vbh_test_billing') DROP LOGIN vbh_test_billing;" >/dev/null || { echo "pre-clean failed" >&2; exit 2; }
+  IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'vbh_test_billing') DROP LOGIN vbh_test_billing;
+  IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'vbh_reader') DROP LOGIN vbh_reader;" >/dev/null || { echo "pre-clean failed" >&2; exit 2; }
 sa_query master "RESTORE DATABASE [$DB] FROM DISK = N'$BACKUP' WITH FILE = 2,
   MOVE 'Variety_Book_House_DB_New' TO '/var/opt/mssql/data/$DB.mdf',
   MOVE 'Variety_Book_House_DB_New_log' TO '/var/opt/mssql/data/${DB}_log.ldf', REPLACE;
@@ -246,6 +248,18 @@ run_script "install.sql after uninstall (round trip)" "$SQLDIR/install.sql"
 run_script "uninstall.sql after round trip" "$SQLDIR/uninstall.sql"
 run_case "$CASES/90_after_uninstall.sql"
 check "Product_Info row count still unchanged" "$BASE_PI" "$(sa_query "$DB" "SELECT COUNT(*) FROM dbo.Product_Info")"
+
+echo "== 9. create-readonly-login.sql (polling mode: the only SQL Server setup it needs)"
+SCRIPT_SYNC_PW="short" run_script "create-readonly-login.sql refuses a short password" "$SQLDIR/create-readonly-login.sql" fail
+check "no reader login created by the refused run" "0" "$(sa_query master "SELECT COUNT(*) FROM sys.server_principals WHERE name = N'vbh_reader'")"
+run_script "create-readonly-login.sql, first run" "$SQLDIR/create-readonly-login.sql"
+run_script "create-readonly-login.sql, second run (idempotent)" "$SQLDIR/create-readonly-login.sql"
+AFTER_READER_OBJ=$(sa_query "$DB" "SELECT COUNT(*) FROM sys.objects")
+check "create-readonly-login.sql created no object (only a login, a user and five grants)" "$BASE_OBJ" "$AFTER_READER_OBJ"
+run_case "$CASES/60_readonly_login_as_login.sql" vbh_reader "$SYNC_PW"
+run_case "$CASES/61_readonly_login_verify.sql"
+check "reading as the reader login changed no object" "$BASE_OBJ" "$(sa_query "$DB" "SELECT COUNT(*) FROM sys.objects")"
+check "Product_Info id/MRP checksum unchanged after the reader login tests" "$BASE_SUM" "$(sa_query "$DB" "SELECT CAST(SUM(CAST(Product_ID AS decimal(38,0))) AS varchar(40)) + '/' + CAST(SUM(CAST(Pro_MRP AS decimal(38,2))) AS varchar(40)) FROM dbo.Product_Info")"
 
 echo
 echo "================ SUMMARY: PASS $PASS, FAIL $FAIL, SQL errors $ERRS ================"

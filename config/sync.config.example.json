@@ -1,13 +1,20 @@
 {
-  "_readme": "Copy to sync.config.json next to VbhSync.exe. Secrets are written as dpapi:<base64> (output of 'VbhSync.exe protect-secret' run ON THE STORE PC). In sql.connectionString only the Password value is a dpapi: token; it is decrypted at startup and put back into the connection string in memory. api.apiKey is the whole dpapi: token. Plain-text values work but log a warning. reconcile: the nightly check for changes the triggers missed; it runs once a day at timeOfDay (local time) but only after a baseline was taken with 'VbhSync.exe reconcile --baseline'; maxEnqueue caps how many products one run may queue.",
+  "_readme": "Copy to sync.config.json next to VbhSync.exe. mode: 'polling' (the default) only READS the billing database with SELECT and keeps its own state in a local file; nothing is installed in billing. 'triggers' uses the triggers, change log and Service Broker installed by sql/install.sql (then the reconcile section applies). Secrets are written as dpapi:<base64> (output of 'VbhSync.exe protect-secret' run ON THE STORE PC). In sql.connectionString only the Password value is a dpapi: token; it is decrypted at startup and put back into the connection string in memory. api.apiKey is the whole dpapi: token. Plain-text values work but log a warning. polling: intervalSeconds = how often the cheap change probe runs; fullScanMinutes = the full comparison runs at least this often whatever the probe says; maxPerCycle = most products one round may send; stateFile = where the state is kept (empty = %ProgramData%\\VbhSync\\polling-state.bin). Before the service sends anything run 'VbhSync.exe baseline' (website already has the catalogue) or 'VbhSync.exe catchup' (send everything once). reconcile (triggers mode only): the nightly check for changes the triggers missed; it runs once a day at timeOfDay (local time) but only after a baseline was taken with 'VbhSync.exe reconcile --baseline'; maxEnqueue caps how many products one run may queue.",
+  "mode": "polling",
   "sql": {
-    "connectionString": "Server=.;Database=Variety_Book_House_DB_New;User Id=vbh_sync;Password=dpapi:PASTE_OUTPUT_OF_PROTECT_SECRET;Connect Timeout=15",
+    "connectionString": "Server=.;Database=Variety_Book_House_DB_New;User Id=vbh_reader;Password=dpapi:PASTE_OUTPUT_OF_PROTECT_SECRET;Connect Timeout=15",
     "instanceName": "MSSQLSERVER"
   },
   "api": {
     "baseUrl": "https://www.varietybookhouse.com",
     "apiKey": "dpapi:PASTE_OUTPUT_OF_PROTECT_SECRET",
     "timeoutSeconds": 60
+  },
+  "polling": {
+    "intervalSeconds": 60,
+    "fullScanMinutes": 60,
+    "maxPerCycle": 5000,
+    "stateFile": ""
   },
   "sync": {
     "batchSize": 100,

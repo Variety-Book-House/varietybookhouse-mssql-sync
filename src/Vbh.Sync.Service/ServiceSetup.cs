@@ -11,7 +11,7 @@ namespace Vbh.Sync.Service;
 internal static class ServiceSetup
 {
     public const string DisplayName = "Variety Book House - Product Sync";
-    public const string Description = "Pushes new products and stock changes from the billing SQL Server to www.varietybookhouse.com.";
+    public const string Description = "Pushes new products and stock changes from the billing SQL Server (read-only) to www.varietybookhouse.com.";
     private const string LocalServiceSid = "*S-1-5-19";
 
     public static int Install(string configPath)
@@ -55,6 +55,19 @@ internal static class ServiceSetup
         var dataDir = Path.GetDirectoryName(SyncHost.LogDirectory)!;
         Directory.CreateDirectory(SyncHost.LogDirectory);
         Run("icacls.exe", Quote(dataDir) + " /grant " + LocalServiceSid + ":(OI)(CI)M");
+
+        if (loaded.Config.IsPolling)
+        {
+            // Polling mode installs nothing in SQL Server (no script to run). It only needs a folder for its state file.
+            var stateDir = Path.GetDirectoryName(loaded.Config.ResolveStateFile());
+            if (!string.IsNullOrEmpty(stateDir) && !string.Equals(Path.GetFullPath(stateDir), Path.GetFullPath(dataDir), StringComparison.OrdinalIgnoreCase))
+            {
+                Directory.CreateDirectory(stateDir);
+                Run("icacls.exe", Quote(stateDir) + " /grant " + LocalServiceSid + ":(OI)(CI)M");
+            }
+            Console.WriteLine("Mode polling: nothing was or needs to be installed in the billing database.");
+            Console.WriteLine("Before starting, record where the sync begins: 'VbhSync.exe baseline' (website already filled) or 'VbhSync.exe catchup'. The service sends nothing until then.");
+        }
 
         Console.WriteLine("Installed " + VbhSyncService.Name + " (depends on " + dependency + "). Start it with: sc start " + VbhSyncService.Name);
         return 0;

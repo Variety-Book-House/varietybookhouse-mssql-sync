@@ -19,15 +19,15 @@ namespace Vbh.Sync.Data;
 /// </summary>
 public sealed class SqlChangeStore : IChangeStore, IReconcileStore
 {
-    /// <summary>Ids per IN (...) list; well under the 2100-parameter limit.</summary>
-    internal const int MaxParams = 1000;
     private readonly string _connectionString;
     private readonly int _commandTimeoutSeconds;
+    private readonly SqlProductReader _products;
 
     public SqlChangeStore(string connectionString, int commandTimeoutSeconds = 60)
     {
         _connectionString = connectionString;
         _commandTimeoutSeconds = commandTimeoutSeconds;
+        _products = new SqlProductReader(connectionString, commandTimeoutSeconds);
     }
 
     public async Task<IReadOnlyList<ChangeEntry>> ReadLogAsync(int limit, CancellationToken ct)
@@ -59,83 +59,11 @@ public sealed class SqlChangeStore : IChangeStore, IReconcileStore
         return list;
     }
 
-    public async Task<IReadOnlyList<ProductRow>> LoadProductsAsync(IReadOnlyCollection<long> productIds, CancellationToken ct)
-    {
-        var rows = new List<ProductRow>();
-        if (productIds.Count == 0) return rows;
-        using (var conn = await OpenAsync(ct).ConfigureAwait(false))
-        {
-            foreach (var chunk in Chunks(productIds.Distinct().ToList()))
-            {
-                var sb = new StringBuilder();
-                sb.Append("SELECT p.Product_ID, p.Product_Title, p.Pro_MRP, p.Product_Barcode, ")
-                  .Append("pm.Publication, sm.Subjaect, am.Author, s.Qty ")
-                  .Append("FROM dbo.Product_Info p ")
-                  .Append("LEFT JOIN dbo.Publication_Master pm ON pm.Publication_Id = p.Publication_Id ")
-                  .Append("LEFT JOIN dbo.Subjaect_Master sm ON sm.Subjaect_Id = p.Subjaect_Id ")
-                  .Append("LEFT JOIN dbo.Author_Master am ON am.Author_Id = p.Author_Id ")
-                  .Append("LEFT JOIN dbo.Admin_Stock s ON s.Product_ID = p.Product_ID ")
-                  .Append("WHERE p.Product_ID IN (");
-                using (var cmd = Command(conn, ""))
-                {
-                    AppendParams(sb, cmd, chunk, SqlDbType.BigInt);
-                    sb.Append(");");
-                    cmd.CommandText = sb.ToString();
-                    using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
-                    {
-                        while (await r.ReadAsync(ct).ConfigureAwait(false))
-                        {
-                            rows.Add(new ProductRow
-                            {
-                                ProductId = r.GetInt64(0),
-                                Title = StringOrNull(r, 1),
-                                Mrp = r.IsDBNull(2) ? (decimal?)null : r.GetDecimal(2),
-                                Barcode = StringOrNull(r, 3),
-                                Publisher = StringOrNull(r, 4),
-                                Subject = StringOrNull(r, 5),
-                                Author = StringOrNull(r, 6),
-                                Qty = StringOrNull(r, 7),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        return rows;
-    }
+    public Task<IReadOnlyList<ProductRow>> LoadProductsAsync(IReadOnlyCollection<long> productIds, CancellationToken ct) =>
+        _products.LoadProductsAsync(productIds, ct);
 
-    public async Task<IReadOnlyDictionary<string, long>> LoadMaxProductIdByBarcodeAsync(IReadOnlyCollection<string> barcodes, CancellationToken ct)
-    {
-        var map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        if (barcodes.Count == 0) return map;
-        using (var conn = await OpenAsync(ct).ConfigureAwait(false))
-        {
-            foreach (var chunk in Chunks(barcodes.Distinct(StringComparer.OrdinalIgnoreCase).ToList()))
-            {
-                // One scan of the heap per chunk: GROUP BY over the trimmed barcode.
-                var sb = new StringBuilder();
-                sb.Append("SELECT x.b, MAX(x.Product_ID) FROM (")
-                  .Append("SELECT LTRIM(RTRIM(Product_Barcode)) AS b, Product_ID FROM dbo.Product_Info ")
-                  .Append("WHERE Product_ID IS NOT NULL AND Product_Barcode IS NOT NULL) x WHERE x.b IN (");
-                using (var cmd = Command(conn, ""))
-                {
-                    AppendParams(sb, cmd, chunk, SqlDbType.VarChar);
-                    sb.Append(") GROUP BY x.b;");
-                    cmd.CommandText = sb.ToString();
-                    using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
-                    {
-                        while (await r.ReadAsync(ct).ConfigureAwait(false))
-                        {
-                            var b = r.GetString(0);
-                            var id = r.GetInt64(1);
-                            if (!map.TryGetValue(b, out var cur) || id > cur) map[b] = id;
-                        }
-                    }
-                }
-            }
-        }
-        return map;
-    }
+    public Task<IReadOnlyDictionary<string, long>> LoadMaxProductIdByBarcodeAsync(IReadOnlyCollection<string> barcodes, CancellationToken ct) =>
+        _products.LoadMaxProductIdByBarcodeAsync(barcodes, ct);
 
     /// <summary>
     /// Upserts the current hash (dbo.VBH_Product_Hash, the single definition shared with the reconcile)
@@ -251,43 +179,14 @@ public sealed class SqlChangeStore : IChangeStore, IReconcileStore
     }
 
     /// <summary>Opens a pooled connection. Used by `check` to verify connectivity.</summary>
-    public async Task<SqlConnection> OpenAsync(CancellationToken ct)
-    {
-        var conn = new SqlConnection(_connectionString);
-        try
-        {
-            await conn.OpenAsync(ct).ConfigureAwait(false);
-            return conn;
-        }
-        catch
-        {
-            conn.Dispose();
-            throw;
-        }
-    }
+    public Task<SqlConnection> OpenAsync(CancellationToken ct) => SqlHelpers.OpenAsync(_connectionString, ct);
 
-    private SqlCommand Command(SqlConnection conn, string sql) =>
-        new SqlCommand(sql, conn) { CommandTimeout = _commandTimeoutSeconds };
+    private SqlCommand Command(SqlConnection conn, string sql) => SqlHelpers.Command(conn, sql, _commandTimeoutSeconds);
 
-    private static void AppendParams<T>(StringBuilder sb, SqlCommand cmd, IReadOnlyList<T> values, SqlDbType type)
-    {
-        for (var i = 0; i < values.Count; i++)
-        {
-            if (i > 0) sb.Append(',');
-            var name = "@p" + i;
-            sb.Append(name);
-            var p = type == SqlDbType.VarChar ? cmd.Parameters.Add(name, type, 50) : cmd.Parameters.Add(name, type);
-            p.Value = values[i]!;
-        }
-    }
+    private static void AppendParams<T>(StringBuilder sb, SqlCommand cmd, IReadOnlyList<T> values, SqlDbType type) =>
+        SqlHelpers.AppendParams(sb, cmd, values, type);
 
-    internal static IEnumerable<List<T>> Chunks<T>(List<T> items)
-    {
-        for (var i = 0; i < items.Count; i += MaxParams)
-            yield return items.GetRange(i, Math.Min(MaxParams, items.Count - i));
-    }
-
-    private static string? StringOrNull(SqlDataReader r, int i) => r.IsDBNull(i) ? null : Convert.ToString(r.GetValue(i));
+    private static IEnumerable<List<T>> Chunks<T>(List<T> items) => SqlHelpers.Chunks(items);
 
     private static char FirstChar(string s) => string.IsNullOrEmpty(s) ? ' ' : s[0];
 }

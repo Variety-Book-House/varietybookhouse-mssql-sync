@@ -5,17 +5,26 @@ using System.Threading.Tasks;
 
 namespace Vbh.Sync.Core;
 
-/// <summary>Access to the change log and the product tables in MSSQL.</summary>
-public interface IChangeStore
+/// <summary>Read-only access to the current product rows (plain SELECTs; no writes of any kind).</summary>
+public interface IProductReader
 {
-    /// <summary>Oldest log rows first (ORDER BY LogId), at most <paramref name="limit"/>.</summary>
-    Task<IReadOnlyList<ChangeEntry>> ReadLogAsync(int limit, CancellationToken ct);
-
     /// <summary>Current rows for the given Product_IDs. Missing ids are simply absent (deleted products).</summary>
     Task<IReadOnlyList<ProductRow>> LoadProductsAsync(IReadOnlyCollection<long> productIds, CancellationToken ct);
 
     /// <summary>For each (trimmed) barcode, the highest Product_ID in Product_Info that holds it.</summary>
     Task<IReadOnlyDictionary<string, long>> LoadMaxProductIdByBarcodeAsync(IReadOnlyCollection<string> barcodes, CancellationToken ct);
+}
+
+/// <summary>
+/// What <see cref="SyncEngine"/> needs: a queue of changed products with log-row semantics
+/// (read, delete = settled, increment attempts, move to dead) plus the product reads.
+/// "triggers" mode implements it over dbo.VBH_Change_Log; "polling" mode over a local state file
+/// (<see cref="PollingChangeStore"/>).
+/// </summary>
+public interface IChangeStore : IProductReader
+{
+    /// <summary>Oldest log rows first (ORDER BY LogId), at most <paramref name="limit"/>.</summary>
+    Task<IReadOnlyList<ChangeEntry>> ReadLogAsync(int limit, CancellationToken ct);
 
     Task DeleteLogAsync(IReadOnlyCollection<long> logIds, CancellationToken ct);
 

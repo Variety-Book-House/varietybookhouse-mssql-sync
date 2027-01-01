@@ -249,3 +249,99 @@ public sealed class FakeRoute : IDisposable
         try { _loop.Wait(2000); } catch { }
     }
 }
+
+/// <summary>
+/// A scratch copy of the billing database exactly as restored from the backup: NO sql/install.sql, no VBH_ objects, no triggers,
+/// no Service Broker. Polling mode must work against this, with a SELECT-only login, and change nothing in it.
+/// </summary>
+public sealed class BillingOnlyDatabase : IDisposable
+{
+    public string Name { get; } = "VBH_PollIT_" + Guid.NewGuid().ToString("N").Substring(0, 10);
+    /// <summary>The SELECT-only login the service would use (created by running sql/create-readonly-login.sql, renamed to be unique).</summary>
+    public string ReaderLogin { get; } = "vbh_it_reader_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+    public string AdminConnectionString { get; } = "";
+    public string ReaderConnectionString { get; } = "";
+    private readonly string _master = "";
+    private readonly bool _created;
+
+    public BillingOnlyDatabase()
+    {
+        if (TestEnv.SkipReason() != null) return;
+        _master = new SqlConnectionStringBuilder(TestEnv.Conn) { InitialCatalog = "master", ConnectTimeout = 15 }.ConnectionString;
+        ScratchDatabase.Exec(_master, $@"RESTORE DATABASE [{Name}] FROM DISK = N'{TestEnv.BackupPath}' WITH FILE = 2,
+            MOVE N'Variety_Book_House_DB_New' TO N'/var/opt/mssql/data/{Name}.mdf',
+            MOVE N'Variety_Book_House_DB_New_log' TO N'/var/opt/mssql/data/{Name}_log.ldf', RECOVERY", 600);
+        _created = true;
+        // The backup was taken in a restricted access mode; only sysadmins could open the restored copy. Billing users get in on the real server.
+        ScratchDatabase.Exec(_master, $"ALTER DATABASE [{Name}] SET MULTI_USER WITH ROLLBACK IMMEDIATE", 120);
+        AdminConnectionString = new SqlConnectionStringBuilder(TestEnv.Conn) { InitialCatalog = Name, ConnectTimeout = 15, ApplicationName = "VbhPollIT-admin" }.ConnectionString;
+
+        // The reader login is created by the real script (only the login name is made unique, the password is random and never printed).
+        var password = "Vbh!" + Guid.NewGuid().ToString("N") + "Aa1";
+        var script = File.ReadAllText(Path.Combine(TestEnv.RepoRoot()!, "sql", "create-readonly-login.sql"))
+            .Replace("$(SyncPassword)", password)
+            .Replace("vbh_reader", ReaderLogin);
+        using (var conn = new SqlConnection(AdminConnectionString))
+        {
+            conn.Open();
+            foreach (var batch in TestEnv.Batches(script))
+                using (var cmd = new SqlCommand(batch, conn) { CommandTimeout = 60 }) cmd.ExecuteNonQuery();
+        }
+        ReaderConnectionString = new SqlConnectionStringBuilder(TestEnv.Conn)
+        {
+            InitialCatalog = Name, UserID = ReaderLogin, Password = password, ConnectTimeout = 15, ApplicationName = "VbhPollIT-reader",
+        }.ConnectionString;
+        SqlConnection.ClearAllPools();
+    }
+
+    public void Exec(string sql, int timeout = 120) => ScratchDatabase.Exec(AdminConnectionString, sql, timeout);
+
+    public object? Scalar(string sql)
+    {
+        using (var conn = new SqlConnection(AdminConnectionString))
+        {
+            conn.Open();
+            using (var cmd = new SqlCommand(sql, conn) { CommandTimeout = 120 }) return cmd.ExecuteScalar();
+        }
+    }
+
+    public List<object[]> Rows(string sql)
+    {
+        var list = new List<object[]>();
+        using (var conn = new SqlConnection(AdminConnectionString))
+        {
+            conn.Open();
+            using (var cmd = new SqlCommand(sql, conn) { CommandTimeout = 120 })
+            using (var r = cmd.ExecuteReader())
+            {
+                while (r.Read())
+                {
+                    var row = new object[r.FieldCount];
+                    r.GetValues(row);
+                    list.Add(row);
+                }
+            }
+        }
+        return list;
+    }
+
+    public void Dispose()
+    {
+        if (!_created) return;
+        SqlConnection.ClearAllPools();
+        try
+        {
+            ScratchDatabase.Exec(_master, $"IF DB_ID(N'{Name}') IS NOT NULL BEGIN ALTER DATABASE [{Name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{Name}]; END", 120);
+            ScratchDatabase.Exec(_master, $"IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'{ReaderLogin}') DROP LOGIN [{ReaderLogin}];", 60);
+        }
+        catch
+        {
+            // best effort; names are unique
+        }
+    }
+}
+
+[CollectionDefinition("billing-only")]
+public sealed class BillingOnlyCollection : ICollectionFixture<BillingOnlyDatabase>
+{
+}

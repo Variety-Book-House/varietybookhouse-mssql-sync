@@ -3,13 +3,14 @@
 # Comments are stripped first (block comments keep their line count), so prose in headers
 # does not trigger. Exit status 1 if anything is found.
 #
-#   tests/sql/lint-2008.sh            # lints sql/*.sql and tests/sql/cases/*.sql
+#   tests/sql/lint-2008.sh            # lints sql/*.sql, tests/sql/cases/*.sql and src/Vbh.Sync.Core/PollingSql.cs
+#                                     # (the SELECTs polling mode sends; that C# file holds only SQL text)
 #   tests/sql/lint-2008.sh file.sql   # lints the given files instead
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 
-if [ "$#" -gt 0 ]; then FILES=("$@"); else FILES=("$REPO"/sql/*.sql "$HERE"/cases/*.sql); fi
+if [ "$#" -gt 0 ]; then FILES=("$@"); else FILES=("$REPO"/sql/*.sql "$HERE"/cases/*.sql "$REPO"/src/Vbh.Sync.Core/PollingSql.cs); fi
 
 # name|extended regex (case-insensitive, applied to comment-stripped text)
 RULES=(

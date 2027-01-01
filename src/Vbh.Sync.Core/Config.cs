@@ -8,10 +8,15 @@ namespace Vbh.Sync.Core;
 
 public sealed class SyncConfig
 {
+    /// <summary>"polling" (default: read-only, nothing is installed in the billing database) or "triggers" (sql/install.sql).</summary>
+    [JsonProperty("mode")] public string Mode { get; set; } = SyncModes.Polling;
     [JsonProperty("sql")] public SqlSection Sql { get; set; } = new SqlSection();
     [JsonProperty("api")] public ApiSection Api { get; set; } = new ApiSection();
     [JsonProperty("sync")] public SyncSection Sync { get; set; } = new SyncSection();
     [JsonProperty("reconcile")] public ReconcileSection Reconcile { get; set; } = new ReconcileSection();
+    [JsonProperty("polling")] public PollingSection Polling { get; set; } = new PollingSection();
+
+    public bool IsPolling => string.Equals(Mode, SyncModes.Polling, StringComparison.OrdinalIgnoreCase);
 
     public sealed class SqlSection
     {
@@ -50,6 +55,19 @@ public sealed class SyncConfig
         [JsonProperty("maxEnqueue")] public int MaxEnqueue { get; set; } = ReconcileOptions.DefaultMaxEnqueue;
     }
 
+    /// <summary>Only used when mode is "polling" (see README, "Polling mode").</summary>
+    public sealed class PollingSection
+    {
+        /// <summary>Seconds between change probes.</summary>
+        [JsonProperty("intervalSeconds")] public int IntervalSeconds { get; set; } = PollingOptions.DefaultIntervalSeconds;
+        /// <summary>The full pass runs at least this often, whatever the probe says.</summary>
+        [JsonProperty("fullScanMinutes")] public int FullScanMinutes { get; set; } = PollingOptions.DefaultFullScanMinutes;
+        /// <summary>Most products one round may send.</summary>
+        [JsonProperty("maxPerCycle")] public int MaxPerCycle { get; set; } = PollingOptions.DefaultMaxPerCycle;
+        /// <summary>Where the polling state is kept; empty = %ProgramData%\VbhSync\polling-state.bin. Environment variables such as %ProgramData% are expanded.</summary>
+        [JsonProperty("stateFile")] public string StateFile { get; set; } = "";
+    }
+
     public SyncEngineOptions ToEngineOptions() => new SyncEngineOptions
     {
         BatchSize = Sync.BatchSize,
@@ -63,6 +81,23 @@ public sealed class SyncConfig
         ReconcileOptions.TryParseTimeOfDay(Reconcile.TimeOfDay, out var tod);
         return new ReconcileOptions { Enabled = Reconcile.Enabled, TimeOfDay = tod, MaxEnqueue = Reconcile.MaxEnqueue };
     }
+
+    public PollingOptions ToPollingOptions() => new PollingOptions
+    {
+        Interval = TimeSpan.FromSeconds(Polling.IntervalSeconds),
+        FullScanInterval = TimeSpan.FromMinutes(Polling.FullScanMinutes),
+        MaxPerCycle = Polling.MaxPerCycle,
+    };
+
+    /// <summary>The configured state file with environment variables expanded, or the default under %ProgramData%.</summary>
+    public string ResolveStateFile()
+    {
+        var configured = Polling.StateFile?.Trim();
+        return string.IsNullOrEmpty(configured) ? DefaultStateFile() : Environment.ExpandEnvironmentVariables(configured);
+    }
+
+    public static string DefaultStateFile() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "VbhSync", "polling-state.bin");
 
     public SyncLoopOptions ToLoopOptions() => new SyncLoopOptions
     {
@@ -126,6 +161,8 @@ public static class SyncConfigLoader
         cfg.Api ??= new SyncConfig.ApiSection();
         cfg.Sync ??= new SyncConfig.SyncSection();
         cfg.Reconcile ??= new SyncConfig.ReconcileSection();
+        cfg.Polling ??= new SyncConfig.PollingSection();
+        if (string.IsNullOrWhiteSpace(cfg.Mode)) cfg.Mode = SyncModes.Polling;
 
         var warnings = new List<string>();
         Validate(cfg);
@@ -136,6 +173,9 @@ public static class SyncConfigLoader
 
     private static void Validate(SyncConfig cfg)
     {
+        cfg.Mode = cfg.Mode.Trim().ToLowerInvariant();
+        if (cfg.Mode != SyncModes.Polling && cfg.Mode != SyncModes.Triggers)
+            throw new ConfigException("mode must be \"polling\" or \"triggers\" (found \"" + cfg.Mode + "\")");
         if (string.IsNullOrWhiteSpace(cfg.Sql.ConnectionString)) throw new ConfigException("sql.connectionString is required");
         if (string.IsNullOrWhiteSpace(cfg.Sql.InstanceName)) cfg.Sql.InstanceName = "MSSQLSERVER";
         if (string.IsNullOrWhiteSpace(cfg.Api.BaseUrl)) throw new ConfigException("api.baseUrl is required");
@@ -153,6 +193,11 @@ public static class SyncConfigLoader
         Range(cfg.Sync.MaxAttempts, 1, 100, "sync.maxAttempts");
         Range(cfg.Sync.LogReadLimit, 1, 2000, "sync.logReadLimit");
         Range(cfg.Reconcile.MaxEnqueue, 1, 100000, "reconcile.maxEnqueue");
+        Range(cfg.Polling.IntervalSeconds, 5, 86400, "polling.intervalSeconds");
+        Range(cfg.Polling.FullScanMinutes, 1, 10080, "polling.fullScanMinutes");
+        Range(cfg.Polling.MaxPerCycle, 1, 100000, "polling.maxPerCycle");
+        if (cfg.Polling.StateFile != null && cfg.Polling.StateFile.Trim().Length > 0 && cfg.Polling.StateFile.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+            throw new ConfigException("polling.stateFile is not a valid path");
         if (!ReconcileOptions.TryParseTimeOfDay(cfg.Reconcile.TimeOfDay, out _))
             throw new ConfigException("reconcile.timeOfDay must be a 24-hour time such as \"03:00\"");
     }

@@ -34,6 +34,7 @@ internal static class CheckCommand
         }
         var cfg = loaded.Config;
         var ct = CancellationToken.None;
+        if (cfg.IsPolling) return PollingCommands.Check(cfg, Pass, Fail, Warn, () => failures);
 
         var sqlOk = false;
         try
@@ -95,6 +96,15 @@ internal static class CheckCommand
             }
         }
 
+        WebsiteProbe(cfg, ct, Pass, Fail);
+
+        Console.WriteLine(failures == 0 ? "All checks passed." : failures + " check(s) failed.");
+        return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>The dry-run probe of POST /api/sync/products (shared by both modes): one item with a barcode that cannot exist.</summary>
+    internal static void WebsiteProbe(SyncConfig cfg, CancellationToken ct, Action<string> pass, Action<string> fail)
+    {
         try
         {
             using (var api = new HttpSyncApi(cfg.Api.BaseUrl, cfg.Api.ApiKey, TimeSpan.FromSeconds(cfg.Api.TimeoutSeconds)))
@@ -102,21 +112,19 @@ internal static class CheckCommand
                 var probe = new SyncItem { MssqlProductId = 1, Action = SyncActions.Updated, Barcode = PingBarcode };
                 var resp = api.PostAsync(new[] { probe }, dryRun: true, ct).GetAwaiter().GetResult();
                 if (resp.Outcome == ApiOutcome.Ok && resp.Results.Count == 1 && resp.Results[0].Status == SyncStatuses.SkippedUnmatched)
-                    Pass("website " + cfg.Api.BaseUrl + HttpSyncApi.RoutePath + " answered the dry-run probe (skipped_unmatched)");
+                    pass("website " + cfg.Api.BaseUrl + HttpSyncApi.RoutePath + " answered the dry-run probe (skipped_unmatched)");
                 else if (resp.Outcome == ApiOutcome.Ok)
-                    Fail("website answered the probe with status '" + (resp.Results.FirstOrDefault()?.Status ?? "?") + "' (expected skipped_unmatched)");
+                    fail("website answered the probe with status '" + (resp.Results.FirstOrDefault()?.Status ?? "?") + "' (expected skipped_unmatched)");
                 else
-                    Fail("website probe: " + resp.Outcome + " HTTP " + (resp.HttpStatus?.ToString() ?? "-") + ": " + resp.Error
+                    fail("website probe: " + resp.Outcome + " HTTP " + (resp.HttpStatus?.ToString() ?? "-") + ": " + resp.Error
                         + (resp.HttpStatus == 401 ? " (API key does not match MSSQL_SYNC_API_KEY)" : resp.HttpStatus == 503 ? " (MSSQL_SYNC_API_KEY not set on the website)" : ""));
             }
         }
         catch (Exception ex)
         {
-            Fail("website probe: " + ex.GetType().Name + ": " + ex.Message);
+            fail("website probe: " + ex.GetType().Name + ": " + ex.Message);
         }
 
-        Console.WriteLine(failures == 0 ? "All checks passed." : failures + " check(s) failed.");
-        return failures == 0 ? 0 : 1;
     }
 }
 

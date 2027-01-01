@@ -1,5 +1,30 @@
 # SQL scripts for the product sync
 
+**Polling mode (the default) needs none of the scripts below except `create-readonly-login.sql`**, and that one is optional: it creates a login that can only `SELECT` from the five billing tables. Nothing is installed in the billing database in polling mode. The rest of this page is triggers mode (`"mode": "triggers"`).
+
+| File | What it does |
+| --- | --- |
+| `create-readonly-login.sql` | Polling mode. Creates the login and database user `vbh_reader` with `SELECT` on `Product_Info`, `Admin_Stock`, `Publication_Master`, `Subjaect_Master`, `Author_Master` and nothing else (no write, no role, no `VBH_*` object, no Service Broker). Needs `SyncPassword`; idempotent; billing can stay open. Undo: `DROP USER [vbh_reader]; DROP LOGIN [vbh_reader];` |
+
+```bat
+set SyncPassword=<a long random password>
+sqlcmd -S <server> -E -d Variety_Book_House_DB_New -b -i create-readonly-login.sql
+```
+
+`tests/sql/run.sh` (section 9) proves the login can run the polling statements, cannot insert, update, delete, truncate, create tables, triggers or queues, or enable Service Broker, holds exactly five `SELECT` grants, and leaves the object count of the database unchanged.
+
+### Switching a triggers install to polling mode
+
+1. While still in triggers mode, empty the change log: `VbhSync.exe --once` (so nothing is waiting in `VBH_Change_Log`), then `sc stop VbhProductSync`.
+2. Set `"mode": "polling"` in `sync.config.json`. Create the read-only login with `create-readonly-login.sql` (or use any account that can read the five tables) and point `sql.connectionString` at it.
+3. `VbhSync.exe baseline` (the website already has what the triggers delivered), then `sc start VbhProductSync`.
+
+The triggers objects stay in the database until you run `drop-sync-login.sql` and `uninstall.sql` (which drops the triggers first, so billing stops writing to the log at once). Polling works with or without them and ignores them.
+
+---
+
+## Triggers mode scripts
+
 These scripts add a change log to the billing database so the Windows service can mirror product changes to the website. They are written for SQL Server 2008 R2 (10.50) or later and run with `sqlcmd` only (they use `:on error exit` and `$(variable)`).
 
 | File | What it does |

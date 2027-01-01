@@ -57,7 +57,7 @@ internal sealed class VbhSyncService : ServiceBase
         if (_host == null) return;
         try
         {
-            await _host.Loop.RunAsync(ct).ConfigureAwait(false);
+            await _host.RunLoopAsync(ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

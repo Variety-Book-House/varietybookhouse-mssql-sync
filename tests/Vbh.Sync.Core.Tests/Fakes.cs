@@ -178,3 +178,86 @@ internal sealed class FakeReconcileStore : IReconcileStore
         return Task.FromResult(new ReconcileResult { Mode = "baseline" });
     }
 }
+
+/// <summary>The read-only database of polling mode: a probe number and a Product_ID -> hash table the test edits.</summary>
+internal sealed class FakePollingSource : IPollingSource
+{
+    public long Probe { get; set; } = 1;
+    public Dictionary<long, HashValue> Hashes { get; } = new Dictionary<long, HashValue>();
+    public int ProbeCalls { get; private set; }
+    public int HashCalls { get; private set; }
+    public Exception? ProbeFailure { get; set; }
+
+    /// <summary>Like a billing edit: changes the product's hash and the probe.</summary>
+    public void Set(long id, int version)
+    {
+        Hashes[id] = H(id, version);
+        Probe++;
+    }
+
+    public void Remove(long id)
+    {
+        Hashes.Remove(id);
+        Probe++;
+    }
+
+    public static HashValue H(long id, int version)
+    {
+        var b = new byte[HashValue.Size];
+        BitConverter.GetBytes(id).CopyTo(b, 0);
+        BitConverter.GetBytes(version).CopyTo(b, 8);
+        b[19] = 7;
+        return HashValue.FromBytes(b);
+    }
+
+    public Task<long> ReadProbeAsync(CancellationToken ct)
+    {
+        ProbeCalls++;
+        if (ProbeFailure != null) throw ProbeFailure;
+        return Task.FromResult(Probe);
+    }
+
+    public Task<Dictionary<long, HashValue>> ReadHashesAsync(CancellationToken ct)
+    {
+        HashCalls++;
+        return Task.FromResult(new Dictionary<long, HashValue>(Hashes));
+    }
+}
+
+/// <summary>Keeps the state as bytes, exactly like the file does, so every save/load also tests the serialiser.</summary>
+internal sealed class MemoryStateStore : IPollingStateStore
+{
+    public byte[]? Bytes { get; set; }
+    public int Saves { get; private set; }
+    public int Loads { get; private set; }
+    public bool Locked { get; set; }
+    public string Location => "memory";
+
+    public PollingStateLoad Load()
+    {
+        Loads++;
+        if (Bytes == null) return new PollingStateLoad(new PollingState(), StateLoadStatus.Missing, "There is no state file at memory.");
+        return new PollingStateLoad(PollingStateFormat.Deserialize(Bytes), StateLoadStatus.Loaded, null);
+    }
+
+    public void Save(PollingState state)
+    {
+        Saves++;
+        Bytes = PollingStateFormat.Serialize(state);
+        state.Dirty = false;
+    }
+
+    public IDisposable AcquireLock()
+    {
+        if (Locked) throw new StateLockedException("locked");
+        Locked = true;
+        return new Release(this);
+    }
+
+    private sealed class Release : IDisposable
+    {
+        private readonly MemoryStateStore _s;
+        public Release(MemoryStateStore s) { _s = s; }
+        public void Dispose() => _s.Locked = false;
+    }
+}
