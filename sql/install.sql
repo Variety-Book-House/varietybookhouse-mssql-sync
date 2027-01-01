@@ -21,7 +21,16 @@
      dbo.VBH_Change_Log          change log, the source of truth (heap-free, PK on LogId)
                                  Attempts column = failed send attempts counted by the service
      dbo.VBH_Change_Dead         rows the service gave up on (dead letters)
-     dbo.VBH_Sync_State          one-row "doorbell already rung" flag (coalescing)
+     dbo.VBH_Sync_State          one-row "doorbell already rung" flag (coalescing) plus the
+                                 reconcile bookkeeping (BaselineAtUtc, LastReconcileAtUtc)
+     dbo.VBH_Sync_Hash           the state of each product as last settled with the website
+                                 (Product_ID, Hash of the synced fields). Written by the service
+                                 after the website answered, read by the nightly reconcile
+     dbo.VBH_Product_Hash        view: the CURRENT hash of every syncable product. The ONE place
+                                 that defines the hash, used by both the service and the reconcile
+     dbo.VBH_Reconcile           procedure behind `VbhSync.exe reconcile`: compares the view with
+                                 VBH_Sync_Hash and enqueues differences into VBH_Change_Log
+                                 (WITH EXECUTE AS OWNER, so vbh_sync still cannot write the log)
      [//VBH/Sync/Wake]           message type (empty)
      [//VBH/Sync/Contract]       contract
      dbo.VBH_Sync_Queue          queue (POISON_MESSAGE_HANDLING OFF: the queue can never
@@ -40,8 +49,13 @@
      If the log insert fails the billing statement still succeeds; the service's
      periodic full reconcile repairs the gap.
 
-   RE-RUNNING: idempotent. Existing tables and their rows are kept; the procedure
-     and triggers are dropped and recreated.
+   RE-RUNNING / UPGRADING: idempotent. Existing tables and their rows are kept (an install
+     from before the reconcile job gains the two State columns, VBH_Sync_Hash, the view and the
+     procedure; nothing is lost). The doorbell procedure and triggers are dropped and recreated.
+     VBH_Reconcile and VBH_Product_Hash are ALTERed in place so that the grants given to
+     vbh_sync by create-sync-login.sql survive a re-run. After an upgrade run
+     create-sync-login.sql once more (it is idempotent) to grant vbh_sync the new objects.
+     A new database has NO reconcile baseline: run `VbhSync.exe reconcile --baseline` once.
 
    ROLLBACK: run sql\uninstall.sql (drops everything above). It deliberately leaves
      Service Broker enabled; see the comment at the top of that file.
@@ -142,6 +156,26 @@ BEGIN
 END
 GO
 
+-- Reconcile bookkeeping lives in the one-row state table (UTC, so the service's clock and time
+-- zone do not matter). Added one column per batch so an upgrade of an older install works.
+IF COL_LENGTH(N'dbo.VBH_Sync_State', N'BaselineAtUtc') IS NULL
+    ALTER TABLE dbo.VBH_Sync_State ADD BaselineAtUtc datetime NULL;        -- NULL = no baseline yet
+GO
+IF COL_LENGTH(N'dbo.VBH_Sync_State', N'LastReconcileAtUtc') IS NULL
+    ALTER TABLE dbo.VBH_Sync_State ADD LastReconcileAtUtc datetime NULL;   -- last successful reconcile or baseline
+GO
+
+/* ---- 4b. Last settled state of each product (reconcile baseline) ------- */
+-- Hash = dbo.VBH_Product_Hash.Hash at the time the website answered for the product.
+-- One row per syncable product; rows of products that vanished are removed by the reconcile.
+IF OBJECT_ID(N'dbo.VBH_Sync_Hash', N'U') IS NULL
+    CREATE TABLE dbo.VBH_Sync_Hash (
+        Product_ID  bigint       NOT NULL CONSTRAINT PK_VBH_Sync_Hash PRIMARY KEY CLUSTERED,
+        Hash        varbinary(20) NOT NULL,
+        SyncedAtUtc datetime     NOT NULL CONSTRAINT DF_VBH_Sync_Hash_SyncedAtUtc DEFAULT (GETUTCDATE())
+    );
+GO
+
 /* ---- 5. Broker objects ------------------------------------------------ */
 IF NOT EXISTS (SELECT 1 FROM sys.service_message_types WHERE name = N'//VBH/Sync/Wake')
     CREATE MESSAGE TYPE [//VBH/Sync/Wake] VALIDATION = EMPTY;
@@ -191,6 +225,170 @@ BEGIN
     BEGIN CATCH
         -- swallow; the log row is already written, the service's timeout drains it
     END CATCH
+END
+GO
+
+/* ---- 6b. The hash of a product (single definition) -------------------- */
+-- One row per Product_ID that the service can send: it exists and has a barcode that is not
+-- empty or "0". Hash = SHA1 over the fields that are synced: title, barcode, MRP, publisher,
+-- subject and author NAME (through the masters, exactly like the service reads them) and the
+-- stock Qty, each trimmed, joined with CHAR(31) so that "ab|c" and "a|bc" differ.
+-- The heaps may hold duplicates (several stock rows, repeated master ids); GROUP BY keeps one
+-- row per product so a duplicate can never make the hash flap. MAX() on the hash is arbitrary
+-- but deterministic. If you EVER change this definition every product differs from its stored
+-- hash: run `VbhSync.exe reconcile --baseline --force` right after (against a database whose
+-- website is in sync), or the next reconcile would re-send everything, capped per run.
+-- Created as a stub and then ALTERed, so existing GRANTs on it survive a re-run.
+IF OBJECT_ID(N'dbo.VBH_Product_Hash', N'V') IS NULL
+    EXEC (N'CREATE VIEW dbo.VBH_Product_Hash AS SELECT CAST(NULL AS bigint) AS Product_ID, CAST(NULL AS varbinary(20)) AS Hash');
+GO
+ALTER VIEW dbo.VBH_Product_Hash
+AS
+SELECT x.Product_ID, MAX(x.Hash) AS Hash
+FROM (
+    SELECT p.Product_ID,
+           HASHBYTES('SHA1',
+                 ISNULL(LTRIM(RTRIM(p.Product_Title)), '')   + CHAR(31)
+               + ISNULL(LTRIM(RTRIM(p.Product_Barcode)), '') + CHAR(31)
+               + ISNULL(CONVERT(varchar(30), p.Pro_MRP), '') + CHAR(31)
+               + ISNULL(LTRIM(RTRIM(pm.Publication)), '')    + CHAR(31)
+               + ISNULL(LTRIM(RTRIM(sm.Subjaect)), '')       + CHAR(31)
+               + ISNULL(LTRIM(RTRIM(am.Author)), '')         + CHAR(31)
+               + ISNULL(LTRIM(RTRIM(s.Qty)), '')) AS Hash
+      FROM dbo.Product_Info p
+      LEFT JOIN dbo.Publication_Master pm ON pm.Publication_Id = p.Publication_Id
+      LEFT JOIN dbo.Subjaect_Master    sm ON sm.Subjaect_Id    = p.Subjaect_Id
+      LEFT JOIN dbo.Author_Master      am ON am.Author_Id      = p.Author_Id
+      LEFT JOIN dbo.Admin_Stock        s  ON s.Product_ID      = p.Product_ID
+     WHERE p.Product_ID IS NOT NULL
+       AND LTRIM(RTRIM(ISNULL(p.Product_Barcode, ''))) NOT IN ('', '0')
+) x
+GROUP BY x.Product_ID;
+GO
+
+/* ---- 6c. Reconcile procedure ------------------------------------------- */
+-- @Mode = 'reconcile' (default): compare the view with VBH_Sync_Hash and enqueue at most
+--         @MaxEnqueue products into VBH_Change_Log: Op 'I' for products with no stored hash
+--         (sent as "created"), Op 'U' for products whose hash differs. Products that already
+--         wait in the log are skipped. Stored hashes of products that vanished (deleted, barcode
+--         emptied) are removed; deletes are never sent. Refuses to run without a baseline.
+-- @Mode = 'baseline': replace VBH_Sync_Hash with the current hashes and enqueue NOTHING. Refuses
+--         when a baseline exists unless @Force = 1. Use it once, after the website is in sync.
+-- @DryRun = 1: only count; nothing is written.
+-- One result row: Mode, DryRun, Tracked, Missing, Changed, Removed, SkippedPending, Enqueued, Remaining.
+-- Set-based (no per-row loop). An application lock keeps two runs (service + console) apart.
+-- WITH EXECUTE AS OWNER: vbh_sync only gets EXECUTE and still has no INSERT on the log.
+IF OBJECT_ID(N'dbo.VBH_Reconcile', N'P') IS NULL
+    EXEC (N'CREATE PROCEDURE dbo.VBH_Reconcile AS RETURN 0');
+GO
+ALTER PROCEDURE dbo.VBH_Reconcile
+    @Mode       varchar(10) = 'reconcile',
+    @MaxEnqueue int         = 5000,
+    @DryRun     bit         = 0,
+    @Force      bit         = 0
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    DECLARE @baselineAt datetime, @baselineTxt varchar(19), @rc int, @busy bit, @err nvarchar(2048);
+    DECLARE @tracked int, @missing int, @changed int, @removed int, @pending int, @total int, @enq int, @remaining int;
+    SET @missing = 0; SET @changed = 0; SET @removed = 0; SET @pending = 0; SET @enq = 0; SET @remaining = 0; SET @busy = 0;
+
+    IF @Mode IS NULL OR @Mode NOT IN ('reconcile', 'baseline')
+    BEGIN RAISERROR(N'VBH_Reconcile: @Mode must be ''reconcile'' or ''baseline''.', 16, 1); RETURN 1; END
+    IF @MaxEnqueue IS NULL OR @MaxEnqueue < 1
+    BEGIN RAISERROR(N'VBH_Reconcile: @MaxEnqueue must be at least 1.', 16, 1); RETURN 1; END
+
+    SELECT @baselineAt = BaselineAtUtc FROM dbo.VBH_Sync_State WHERE Id = 1;
+    IF @Mode = 'reconcile' AND @baselineAt IS NULL
+    BEGIN RAISERROR(N'VBH_Reconcile: there is no baseline yet. Run "VbhSync.exe reconcile --baseline" once (after the website is in sync with this database).', 16, 1); RETURN 1; END
+    IF @Mode = 'baseline' AND @baselineAt IS NOT NULL AND @Force = 0 AND @DryRun = 0
+    BEGIN
+        SET @baselineTxt = CONVERT(varchar(19), @baselineAt, 120);
+        RAISERROR(N'VBH_Reconcile: a baseline already exists (set %s UTC). A new baseline hides every difference found so far; pass --force (@Force = 1) if that is what you want.', 16, 1, @baselineTxt);
+        RETURN 1;
+    END
+
+    BEGIN TRY
+        BEGIN TRAN;
+        EXEC @rc = sp_getapplock @Resource = N'VBH_Reconcile', @LockMode = N'Exclusive',
+                                 @LockOwner = N'Transaction', @LockTimeout = 0;
+        IF @rc < 0
+        BEGIN
+            SET @busy = 1;
+            ROLLBACK TRAN;
+        END
+        ELSE
+        BEGIN
+            CREATE TABLE #cur (Product_ID bigint NOT NULL PRIMARY KEY, Hash varbinary(20) NOT NULL);
+            INSERT #cur (Product_ID, Hash) SELECT Product_ID, Hash FROM dbo.VBH_Product_Hash;
+            SET @tracked = @@ROWCOUNT;
+
+            IF @Mode = 'baseline'
+            BEGIN
+                IF @DryRun = 0
+                BEGIN
+                    DELETE FROM dbo.VBH_Sync_Hash;
+                    INSERT dbo.VBH_Sync_Hash (Product_ID, Hash) SELECT Product_ID, Hash FROM #cur;
+                    UPDATE dbo.VBH_Sync_State SET BaselineAtUtc = GETUTCDATE(), LastReconcileAtUtc = GETUTCDATE() WHERE Id = 1;
+                END
+            END
+            ELSE
+            BEGIN
+                -- products with no stored hash ('M'issing) or a different one ('C'hanged)
+                SELECT c.Product_ID, CASE WHEN h.Product_ID IS NULL THEN 'M' ELSE 'C' END AS Kind
+                  INTO #diff
+                  FROM #cur c
+                  LEFT JOIN dbo.VBH_Sync_Hash h ON h.Product_ID = c.Product_ID
+                 WHERE h.Product_ID IS NULL OR h.Hash <> c.Hash;
+
+                -- already waiting in the log: the normal pipeline will send the current state anyway
+                DELETE d FROM #diff d WHERE EXISTS (SELECT 1 FROM dbo.VBH_Change_Log l WHERE l.Product_ID = d.Product_ID);
+                SET @pending = @@ROWCOUNT;
+
+                SELECT @missing = ISNULL(SUM(CASE WHEN Kind = 'M' THEN 1 ELSE 0 END), 0),
+                       @changed = ISNULL(SUM(CASE WHEN Kind = 'C' THEN 1 ELSE 0 END), 0)
+                  FROM #diff;
+                SET @total = @missing + @changed;
+
+                SELECT @removed = COUNT(*) FROM dbo.VBH_Sync_Hash h WHERE NOT EXISTS (SELECT 1 FROM #cur c WHERE c.Product_ID = h.Product_ID);
+
+                IF @DryRun = 0
+                BEGIN
+                    DELETE h FROM dbo.VBH_Sync_Hash h WHERE NOT EXISTS (SELECT 1 FROM #cur c WHERE c.Product_ID = h.Product_ID);
+
+                    INSERT dbo.VBH_Change_Log (Product_ID, Source, Op)
+                    SELECT TOP (@MaxEnqueue) Product_ID, 'P', CASE Kind WHEN 'M' THEN 'I' ELSE 'U' END
+                      FROM #diff ORDER BY Product_ID;
+                    SET @enq = @@ROWCOUNT;
+
+                    UPDATE dbo.VBH_Sync_State SET LastReconcileAtUtc = GETUTCDATE() WHERE Id = 1;
+                END
+                ELSE
+                    SET @enq = CASE WHEN @total < @MaxEnqueue THEN @total ELSE @MaxEnqueue END;
+
+                SET @remaining = @total - @enq;
+            END
+            COMMIT TRAN;
+        END
+    END TRY
+    BEGIN CATCH
+        SET @err = ERROR_MESSAGE();
+        IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+        RAISERROR(N'VBH_Reconcile failed and was rolled back: %s', 16, 1, @err);
+        RETURN 1;
+    END CATCH
+
+    IF @busy = 1
+    BEGIN RAISERROR(N'VBH_Reconcile: another reconcile or baseline is running right now; try again later.', 16, 1); RETURN 1; END
+
+    -- wake a running service so it drains the new rows now (best effort, never raises)
+    IF @enq > 0 AND @DryRun = 0 EXEC dbo.VBH_Ring_Doorbell;
+
+    SELECT @Mode AS Mode, @DryRun AS DryRun, @tracked AS Tracked, @missing AS Missing, @changed AS Changed,
+           @removed AS Removed, @pending AS SkippedPending, @enq AS Enqueued, @remaining AS Remaining;
+    RETURN 0;
 END
 GO
 
@@ -315,6 +513,11 @@ SET @missing = N'';
 IF OBJECT_ID(N'dbo.VBH_Change_Log', N'U') IS NULL         SET @missing = @missing + N' VBH_Change_Log';
 IF OBJECT_ID(N'dbo.VBH_Change_Dead', N'U') IS NULL        SET @missing = @missing + N' VBH_Change_Dead';
 IF OBJECT_ID(N'dbo.VBH_Sync_State', N'U') IS NULL         SET @missing = @missing + N' VBH_Sync_State';
+IF COL_LENGTH(N'dbo.VBH_Sync_State', N'BaselineAtUtc') IS NULL      SET @missing = @missing + N' VBH_Sync_State.BaselineAtUtc';
+IF COL_LENGTH(N'dbo.VBH_Sync_State', N'LastReconcileAtUtc') IS NULL SET @missing = @missing + N' VBH_Sync_State.LastReconcileAtUtc';
+IF OBJECT_ID(N'dbo.VBH_Sync_Hash', N'U') IS NULL          SET @missing = @missing + N' VBH_Sync_Hash';
+IF OBJECT_ID(N'dbo.VBH_Product_Hash', N'V') IS NULL       SET @missing = @missing + N' VBH_Product_Hash';
+IF OBJECT_ID(N'dbo.VBH_Reconcile', N'P') IS NULL          SET @missing = @missing + N' VBH_Reconcile';
 IF OBJECT_ID(N'dbo.VBH_Sync_Queue', N'SQ') IS NULL        SET @missing = @missing + N' VBH_Sync_Queue';
 IF OBJECT_ID(N'dbo.VBH_Ring_Doorbell', N'P') IS NULL      SET @missing = @missing + N' VBH_Ring_Doorbell';
 IF OBJECT_ID(N'dbo.trg_VBH_Product_Info_Sync', N'TR') IS NULL SET @missing = @missing + N' trg_VBH_Product_Info_Sync';
@@ -323,5 +526,9 @@ IF NOT EXISTS (SELECT 1 FROM sys.services WHERE name = N'//VBH/Sync/Service') SE
 IF @missing <> N''
     RAISERROR(N'STOP: install incomplete, missing:%s', 16, 1, @missing);
 ELSE
-    PRINT N'VBH install OK: change log, dead letters, doorbell, queue, service and 2 triggers are in place.';
+BEGIN
+    PRINT N'VBH install OK: change log, dead letters, doorbell, queue, service, 2 triggers and the reconcile objects are in place.';
+    IF EXISTS (SELECT 1 FROM dbo.VBH_Sync_State WHERE Id = 1 AND BaselineAtUtc IS NULL)
+        PRINT N'NOTE: no reconcile baseline yet. After the website is in sync, run VbhSync.exe reconcile --baseline once; the nightly reconcile stays off until then.';
+END
 GO

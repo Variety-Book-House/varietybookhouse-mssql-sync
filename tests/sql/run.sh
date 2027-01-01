@@ -10,7 +10,8 @@
 #
 # Environment (all optional):
 #   DOCKER_CONFIG          docker config dir (default: the session scratchpad dockercfg)
-#   VBH_SA_PASSWORD_FILE   file holding the container's SA password (never printed)
+#   VBH_SA_PASSWORD_FILE   file holding the container's SA password (never printed). Without it the
+#                          container's own MSSQL_SA_PASSWORD is used, inside the container only
 #   VBH_CONTAINER          container name (default vbh-mssql)
 #   VBH_BACKUP             backup path inside the container
 set -u -o pipefail
@@ -29,8 +30,11 @@ DB="VBH_SQLTEST"
 SQLCMD="/opt/mssql-tools18/bin/sqlcmd"
 RDIR="/tmp/vbh_sqltest"
 
-[ -r "$PWFILE" ] || { echo "cannot read SA password file: $PWFILE" >&2; exit 2; }
-SA_PW="$(cat "$PWFILE")"
+# SA password: from the password file when there is one. Otherwise it is never read onto this host
+# at all: sqlcmd runs inside the container and takes MSSQL_SA_PASSWORD from the container's own
+# environment (SA_PW then holds only a marker).
+SA_IN_CONTAINER="@container-env@"
+if [ -r "$PWFILE" ]; then SA_PW="$(cat "$PWFILE")"; else SA_PW="$SA_IN_CONTAINER"; fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/vbhsql.XXXXXX")"
 
 SYNC_PW="Vbh!$(openssl rand -hex 8)Aa1"
@@ -40,14 +44,25 @@ PASS=0; FAIL=0; ERRS=0
 OUT="$WORK/out.txt"
 
 # ---------------------------------------------------------------------------------------------
+# sqlcmd_as <user> <password> <sqlcmd args...>: runs sqlcmd in the container. The SA marker means
+# "use the container's MSSQL_SA_PASSWORD" (resolved inside the container, never on this host).
+sqlcmd_as() {
+  local user="$1" pw="$2"; shift 2
+  if [ "$pw" = "$SA_IN_CONTAINER" ]; then
+    docker exec -e SyncPassword -e BillingPw "$CONTAINER" \
+      sh -c 'SQLCMDUSER="$0" SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" exec "$@"' "$user" "$SQLCMD" -C -S localhost "$@"
+  else
+    SQLCMDUSER="$user" SQLCMDPASSWORD="$pw" \
+      docker exec -e SQLCMDUSER -e SQLCMDPASSWORD -e SyncPassword -e BillingPw "$CONTAINER" "$SQLCMD" -C -S localhost "$@"
+  fi
+}
+
 # sqlrun <user> <password> <database> <file-in-container> [extra sqlcmd args]
 # Scripting variables SyncPassword / BillingPw are passed through the environment (sqlcmd reads
 # them), the login password through SQLCMDPASSWORD; nothing secret is on a command line.
 sqlrun() {
   local user="$1" pw="$2" db="$3" file="$4"; shift 4
-  SQLCMDUSER="$user" SQLCMDPASSWORD="$pw" \
-    docker exec -e SQLCMDUSER -e SQLCMDPASSWORD -e SyncPassword -e BillingPw \
-      "$CONTAINER" "$SQLCMD" -C -S localhost -d "$db" -b -W -i "$file" "$@"
+  sqlcmd_as "$user" "$pw" -d "$db" -b -W -i "$file" "$@"
 }
 
 # put_file <local-file> -> prints container path
@@ -101,7 +116,7 @@ run_script() {
 }
 
 sa_query() {   # sa_query <db> <sql> -> stdout (plain values)
-  SQLCMDPASSWORD="$SA_PW" docker exec -e SQLCMDPASSWORD "$CONTAINER" "$SQLCMD" -C -S localhost -U sa -d "$1" -h -1 -W -b -Q "SET NOCOUNT ON; $2"
+  sqlcmd_as sa "$SA_PW" -d "$1" -h -1 -W -b -Q "SET NOCOUNT ON; $2"
 }
 
 check() {      # check <name> <expected> <actual>
@@ -163,7 +178,7 @@ check "preflight changed nothing (sys.objects count)" "$BASE_OBJ" "$(sa_query "$
 
 # preflight must FAIL (not crash) in a database that lacks the tables: run it in master
 rpath="$(put_file "$SQLDIR/preflight.sql")"
-SQLCMDPASSWORD="$SA_PW" SQLCMDUSER=sa docker exec -e SQLCMDUSER -e SQLCMDPASSWORD "$CONTAINER" "$SQLCMD" -C -S localhost -d master -b -W -i "$rpath" >"$OUT" 2>&1
+sqlcmd_as sa "$SA_PW" -d master -b -W -i "$rpath" >"$OUT" 2>&1
 if grep -q '^FAIL: required tables missing' "$OUT" && grep -q '^RESULT: FAIL' "$OUT"; then PASS=$((PASS + 1)); echo "PASS: preflight FAILs cleanly when run in the wrong database"
 else FAIL=$((FAIL + 1)); echo "FAIL: preflight in master did not report missing tables"; sed 's/^/      | /' "$OUT"; fi
 
@@ -174,23 +189,30 @@ run_case "$CASES/05_installed_objects.sql"
 run_case "$CASES/06_pre_reinstall.sql"
 run_script "install.sql, second run (idempotent)" "$SQLDIR/install.sql"
 run_case "$CASES/07_post_reinstall.sql"
+# upgrade path: make the database look like an install from before the reconcile job, then install over it
+run_case "$CASES/08_simulate_pre_reconcile_install.sql"
+run_script "install.sql over an install without the reconcile objects (upgrade)" "$SQLDIR/install.sql"
+run_case "$CASES/09_post_upgrade.sql"
 
 echo "== 3. create-sync-login.sql"
 SCRIPT_SYNC_PW="short" run_script "create-sync-login.sql refuses a short password" "$SQLDIR/create-sync-login.sql" fail
 check "no login created by the refused run" "0" "$(sa_query master "SELECT COUNT(*) FROM sys.server_principals WHERE name = N'vbh_sync'")"
 # no SyncPassword at all: variable undefined
 rpath="$(put_file "$SQLDIR/create-sync-login.sql")"
-SQLCMDPASSWORD="$SA_PW" SQLCMDUSER=sa docker exec -e SQLCMDUSER -e SQLCMDPASSWORD "$CONTAINER" "$SQLCMD" -C -S localhost -d "$DB" -b -W -i "$rpath" >"$OUT" 2>&1; rc=$?
+sqlcmd_as sa "$SA_PW" -d "$DB" -b -W -i "$rpath" >"$OUT" 2>&1; rc=$?
 if [ "$rc" -ne 0 ] && grep -q 'SyncPassword' "$OUT"; then PASS=$((PASS + 1)); echo "PASS: create-sync-login.sql refuses to run without SyncPassword"
 else FAIL=$((FAIL + 1)); echo "FAIL: create-sync-login.sql ran without SyncPassword (exit $rc)"; sed 's/^/      | /' "$OUT"; fi
 run_script "create-sync-login.sql, first run" "$SQLDIR/create-sync-login.sql"
 run_script "create-sync-login.sql, second run (idempotent)" "$SQLDIR/create-sync-login.sql"
 # the login really connects with the password that was supplied
-r=$(SQLCMDUSER=vbh_sync SQLCMDPASSWORD="$SYNC_PW" docker exec -e SQLCMDUSER -e SQLCMDPASSWORD "$CONTAINER" "$SQLCMD" -C -S localhost -d "$DB" -h -1 -W -b -Q "SET NOCOUNT ON; SELECT SUSER_SNAME()" 2>&1)
+r=$(sqlcmd_as vbh_sync "$SYNC_PW" -d "$DB" -h -1 -W -b -Q "SET NOCOUNT ON; SELECT SUSER_SNAME()" 2>&1)
 check "vbh_sync can connect with the supplied password" "vbh_sync" "$r"
 
-echo "== 4. logging, no-op, rollback, doorbell, failure isolation"
-for c in 10_logging_product_info 11_logging_admin_stock 12_noop_updates 13_rollback 20_doorbell 30_failure_isolation 31_broker_disabled; do
+run_script "install.sql re-run while vbh_sync exists" "$SQLDIR/install.sql"
+run_case "$CASES/34_grants_survive_reinstall.sql"
+
+echo "== 4. logging, no-op, rollback, doorbell, failure isolation, reconcile"
+for c in 10_logging_product_info 11_logging_admin_stock 12_noop_updates 13_rollback 20_doorbell 30_failure_isolation 31_broker_disabled 33_reconcile; do
   run_case "$CASES/$c.sql"
 done
 # the failure tests dropped and recreated the queue, which removes its grants: re-apply them

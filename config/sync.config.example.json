@@ -1,5 +1,5 @@
 {
-  "_readme": "Copy to sync.config.json next to VbhSync.exe. Secrets are written as dpapi:<base64> (output of 'VbhSync.exe protect-secret' run ON THE STORE PC). In sql.connectionString only the Password value is a dpapi: token; it is decrypted at startup and put back into the connection string in memory. api.apiKey is the whole dpapi: token. Plain-text values work but log a warning.",
+  "_readme": "Copy to sync.config.json next to VbhSync.exe. Secrets are written as dpapi:<base64> (output of 'VbhSync.exe protect-secret' run ON THE STORE PC). In sql.connectionString only the Password value is a dpapi: token; it is decrypted at startup and put back into the connection string in memory. api.apiKey is the whole dpapi: token. Plain-text values work but log a warning. reconcile: the nightly check for changes the triggers missed; it runs once a day at timeOfDay (local time) but only after a baseline was taken with 'VbhSync.exe reconcile --baseline'; maxEnqueue caps how many products one run may queue.",
   "sql": {
     "connectionString": "Server=.;Database=Variety_Book_House_DB_New;User Id=vbh_sync;Password=dpapi:PASTE_OUTPUT_OF_PROTECT_SECRET;Connect Timeout=15",
     "instanceName": "MSSQLSERVER"
@@ -16,5 +16,10 @@
     "safetyPollMinutes": 5,
     "maxAttempts": 3,
     "logReadLimit": 1000
+  },
+  "reconcile": {
+    "enabled": true,
+    "timeOfDay": "03:00",
+    "maxEnqueue": 5000
   }
 }

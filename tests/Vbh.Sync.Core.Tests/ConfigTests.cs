@@ -129,3 +129,55 @@ public class ConfigTests
         Assert.False(SyncConfigLoader.IsProtected("abc"));
     }
 }
+
+public class ReconcileConfigTests
+{
+    private readonly ReverseProtector _p = new ReverseProtector();
+
+    private string Json(string reconcile = "") =>
+        "{ \"sql\": { \"connectionString\": \"Server=.;Database=DB;User Id=u;Password=dpapi:" + _p.Protect("pw") + "\" },"
+        + " \"api\": { \"baseUrl\": \"https://www.varietybookhouse.com\", \"apiKey\": \"dpapi:" + _p.Protect("k") + "\" }"
+        + (reconcile.Length > 0 ? ", \"reconcile\": {" + reconcile + "}" : "") + " }";
+
+    [Fact]
+    public void Defaults_are_enabled_at_0300_with_a_cap_of_5000()
+    {
+        var c = SyncConfigLoader.LoadJson(Json(), _p).Config;
+        var o = c.ToReconcileOptions();
+        Assert.True(o.Enabled);
+        Assert.Equal(TimeSpan.FromHours(3), o.TimeOfDay);
+        Assert.Equal(5000, o.MaxEnqueue);
+    }
+
+    [Fact]
+    public void Values_are_read_from_the_reconcile_section()
+    {
+        var c = SyncConfigLoader.LoadJson(Json("\"enabled\": false, \"timeOfDay\": \"23:45\", \"maxEnqueue\": 250"), _p).Config;
+        var o = c.ToReconcileOptions();
+        Assert.False(o.Enabled);
+        Assert.Equal(new TimeSpan(23, 45, 0), o.TimeOfDay);
+        Assert.Equal(250, o.MaxEnqueue);
+    }
+
+    [Theory]
+    [InlineData("\"timeOfDay\": \"24:00\"")]
+    [InlineData("\"timeOfDay\": \"3am\"")]
+    [InlineData("\"timeOfDay\": \"\"")]
+    [InlineData("\"maxEnqueue\": 0")]
+    [InlineData("\"maxEnqueue\": 100001")]
+    public void Invalid_values_are_rejected(string reconcile)
+    {
+        Assert.Throws<ConfigException>(() => SyncConfigLoader.LoadJson(Json(reconcile), _p));
+    }
+
+    [Fact]
+    public void The_example_config_documents_the_reconcile_section()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "sync.config.example.json");
+        var json = File.ReadAllText(path).Replace("dpapi:PASTE_OUTPUT_OF_PROTECT_SECRET", "dpapi:" + _p.Protect("x"));
+        var o = SyncConfigLoader.LoadJson(json, _p).Config.ToReconcileOptions();
+        Assert.True(o.Enabled);
+        Assert.Equal(TimeSpan.FromHours(3), o.TimeOfDay);
+        Assert.Equal(5000, o.MaxEnqueue);
+    }
+}

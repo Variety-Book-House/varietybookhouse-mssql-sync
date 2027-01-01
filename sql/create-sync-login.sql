@@ -21,7 +21,17 @@
                                     read the log, count failed attempts (Attempts), delete rows
                                     once the website answered 2xx
      INSERT  VBH_Change_Dead        move rows that failed permanently
-     SELECT, UPDATE  VBH_Sync_State re-arm the doorbell flag (Pending = 0)
+     SELECT, UPDATE  VBH_Sync_State re-arm the doorbell flag (Pending = 0); read when the last
+                                    reconcile ran and whether a baseline exists
+     SELECT, INSERT, UPDATE, DELETE  VBH_Sync_Hash
+                                    record the settled state of a product after the website
+                                    answered; `reconcile` housekeeping; an operator may delete
+                                    rows to force a re-send of a product
+     SELECT  VBH_Product_Hash       the view that defines the hash (read for the product ids
+                                    the service just settled)
+     EXECUTE VBH_Reconcile          `VbhSync.exe reconcile` and the nightly job. The procedure runs
+                                    WITH EXECUTE AS OWNER, so vbh_sync STILL cannot insert into
+                                    VBH_Change_Log itself
      RECEIVE VBH_Sync_Queue         WAITFOR (RECEIVE ...) and END CONVERSATION
      ALTER   VBH_Sync_Queue         ALTER QUEUE ... STATUS = ON if it was ever disabled
                                     (also lets it read sys.service_queues.is_receive_enabled)
@@ -40,7 +50,10 @@ IF OBJECT_ID(N'dbo.VBH_Change_Log', N'U') IS NULL
    OR OBJECT_ID(N'dbo.VBH_Change_Dead', N'U') IS NULL
    OR OBJECT_ID(N'dbo.VBH_Sync_State', N'U') IS NULL
    OR OBJECT_ID(N'dbo.VBH_Sync_Queue', N'SQ') IS NULL
-    RAISERROR(N'STOP: VBH objects not found. Run install.sql in this database first.', 16, 1);
+   OR OBJECT_ID(N'dbo.VBH_Sync_Hash', N'U') IS NULL
+   OR OBJECT_ID(N'dbo.VBH_Product_Hash', N'V') IS NULL
+   OR OBJECT_ID(N'dbo.VBH_Reconcile', N'P') IS NULL
+    RAISERROR(N'STOP: VBH objects not found (or an older install). Run install.sql in this database first.', 16, 1);
 IF LEN(N'$(SyncPassword)') < 12
     RAISERROR(N'STOP: SyncPassword must be at least 12 characters.', 16, 1);
 GO
@@ -79,6 +92,9 @@ GRANT SELECT ON OBJECT::dbo.Author_Master       TO [vbh_sync];
 GRANT SELECT, UPDATE, DELETE ON OBJECT::dbo.VBH_Change_Log  TO [vbh_sync];
 GRANT INSERT                 ON OBJECT::dbo.VBH_Change_Dead TO [vbh_sync];
 GRANT SELECT, UPDATE         ON OBJECT::dbo.VBH_Sync_State  TO [vbh_sync];
+GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.VBH_Sync_Hash TO [vbh_sync];
+GRANT SELECT                 ON OBJECT::dbo.VBH_Product_Hash TO [vbh_sync];
+GRANT EXECUTE                ON OBJECT::dbo.VBH_Reconcile   TO [vbh_sync];
 
 GRANT RECEIVE ON OBJECT::dbo.VBH_Sync_Queue TO [vbh_sync];
 GRANT ALTER   ON OBJECT::dbo.VBH_Sync_Queue TO [vbh_sync];

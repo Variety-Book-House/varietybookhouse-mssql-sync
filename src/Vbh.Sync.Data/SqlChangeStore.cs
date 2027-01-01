@@ -17,7 +17,7 @@ namespace Vbh.Sync.Data;
 /// Product_Info / Admin_Stock / *_Master are heaps without indexes, so every read is one
 /// set-based statement per cycle (no per-row subqueries).
 /// </summary>
-public sealed class SqlChangeStore : IChangeStore
+public sealed class SqlChangeStore : IChangeStore, IReconcileStore
 {
     /// <summary>Ids per IN (...) list; well under the 2100-parameter limit.</summary>
     internal const int MaxParams = 1000;
@@ -136,6 +136,80 @@ public sealed class SqlChangeStore : IChangeStore
         }
         return map;
     }
+
+    /// <summary>
+    /// Upserts the current hash (dbo.VBH_Product_Hash, the single definition shared with the reconcile)
+    /// of each settled product. UPDATE then INSERT instead of MERGE: plain and safe on 2008 R2.
+    /// </summary>
+    public Task MarkSyncedAsync(IReadOnlyCollection<long> productIds, CancellationToken ct)
+    {
+        const string sql =
+            "SET XACT_ABORT ON; BEGIN TRAN; " +
+            "UPDATE h SET Hash = v.Hash, SyncedAtUtc = GETUTCDATE() " +
+            "FROM dbo.VBH_Sync_Hash h JOIN dbo.VBH_Product_Hash v ON v.Product_ID = h.Product_ID " +
+            "WHERE v.Product_ID IN ({0}); " +
+            "INSERT INTO dbo.VBH_Sync_Hash (Product_ID, Hash) " +
+            "SELECT v.Product_ID, v.Hash FROM dbo.VBH_Product_Hash v " +
+            "WHERE v.Product_ID IN ({0}) AND NOT EXISTS (SELECT 1 FROM dbo.VBH_Sync_Hash h WHERE h.Product_ID = v.Product_ID); " +
+            "COMMIT TRAN;";
+        return ExecuteForIdsAsync(sql, productIds, null, ct);
+    }
+
+    public async Task<ReconcileState> GetStateAsync(CancellationToken ct)
+    {
+        const string sql =
+            "SELECT BaselineAtUtc, LastReconcileAtUtc, (SELECT COUNT_BIG(*) FROM dbo.VBH_Sync_Hash) " +
+            "FROM dbo.VBH_Sync_State WHERE Id = 1;";
+        using (var conn = await OpenAsync(ct).ConfigureAwait(false))
+        using (var cmd = Command(conn, sql))
+        using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            if (!await r.ReadAsync(ct).ConfigureAwait(false)) throw new InvalidOperationException("dbo.VBH_Sync_State has no row; run sql/install.sql.");
+            return new ReconcileState
+            {
+                BaselineAtUtc = UtcOrNull(r, 0),
+                LastRunAtUtc = UtcOrNull(r, 1),
+                TrackedProducts = r.GetInt64(2),
+            };
+        }
+    }
+
+    public Task<ReconcileResult> ReconcileAsync(int maxEnqueue, bool dryRun, CancellationToken ct) =>
+        ExecReconcileAsync("reconcile", maxEnqueue, dryRun, false, ct);
+
+    public Task<ReconcileResult> BaselineAsync(bool dryRun, bool force, CancellationToken ct) =>
+        ExecReconcileAsync("baseline", ReconcileOptions.DefaultMaxEnqueue, dryRun, force, ct);
+
+    private async Task<ReconcileResult> ExecReconcileAsync(string mode, int maxEnqueue, bool dryRun, bool force, CancellationToken ct)
+    {
+        using (var conn = await OpenAsync(ct).ConfigureAwait(false))
+        using (var cmd = new SqlCommand("dbo.VBH_Reconcile", conn) { CommandType = CommandType.StoredProcedure, CommandTimeout = Math.Max(_commandTimeoutSeconds, 600) })
+        {
+            cmd.Parameters.Add("@Mode", SqlDbType.VarChar, 10).Value = mode;
+            cmd.Parameters.Add("@MaxEnqueue", SqlDbType.Int).Value = maxEnqueue;
+            cmd.Parameters.Add("@DryRun", SqlDbType.Bit).Value = dryRun;
+            cmd.Parameters.Add("@Force", SqlDbType.Bit).Value = force;
+            using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+            {
+                if (!await r.ReadAsync(ct).ConfigureAwait(false)) throw new InvalidOperationException("dbo.VBH_Reconcile returned no result row.");
+                return new ReconcileResult
+                {
+                    Mode = r.GetString(0),
+                    DryRun = r.GetBoolean(1),
+                    Tracked = r.GetInt32(2),
+                    Missing = r.GetInt32(3),
+                    Changed = r.GetInt32(4),
+                    Removed = r.GetInt32(5),
+                    SkippedPending = r.GetInt32(6),
+                    Enqueued = r.GetInt32(7),
+                    Remaining = r.GetInt32(8),
+                };
+            }
+        }
+    }
+
+    private static DateTime? UtcOrNull(SqlDataReader r, int i) =>
+        r.IsDBNull(i) ? (DateTime?)null : DateTime.SpecifyKind(r.GetDateTime(i), DateTimeKind.Utc);
 
     public Task DeleteLogAsync(IReadOnlyCollection<long> logIds, CancellationToken ct) =>
         ExecuteForIdsAsync("DELETE FROM dbo.VBH_Change_Log WHERE LogId IN ({0});", logIds, null, ct);

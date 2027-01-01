@@ -82,6 +82,7 @@ public sealed class SyncEngine : ISyncEngine
     private readonly ISyncApi _api;
     private readonly ISyncLog _log;
     private readonly SyncEngineOptions _options;
+    private bool _markFailing;
 
     public SyncEngine(IChangeStore store, ISyncApi api, ISyncLog log, SyncEngineOptions options)
     {
@@ -190,6 +191,7 @@ public sealed class SyncEngine : ISyncEngine
         }
 
         var processed = new List<long>();
+        var settledProducts = new List<long>();   // products whose state the website has settled: recorded for the reconcile
         var retry = new List<long>();
         var dead = new Dictionary<string, List<long>>(StringComparer.Ordinal);
 
@@ -209,6 +211,7 @@ public sealed class SyncEngine : ISyncEngine
             {
                 result.Count(status!);
                 processed.AddRange(logIds);
+                settledProducts.Add(id);
             }
             else if (status == SyncStatuses.Invalid)
             {
@@ -216,6 +219,9 @@ public sealed class SyncEngine : ISyncEngine
                 var reason = Truncate("invalid: " + (r!.Reason ?? "no reason given"));
                 _log.Warn("Product " + id + " rejected as invalid (" + (r.Reason ?? "no reason") + "); dead-lettered.");
                 AddTo(dead, reason, logIds);
+                // Sending the same data again is rejected the same way, so the reconcile must not re-send it every night.
+                // (An 'error' that ran out of attempts is NOT recorded: it may have been the website's fault, so the reconcile retries it.)
+                settledProducts.Add(id);
             }
             else
             {
@@ -251,6 +257,33 @@ public sealed class SyncEngine : ISyncEngine
         {
             await _store.MoveToDeadAsync(kv.Value, kv.Key, ct).ConfigureAwait(false);
             result.LogRowsDeadLettered += kv.Value.Count;
+        }
+        await RecordSettledAsync(settledProducts, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Stores the hash of what the website has settled. It is a bookkeeping side effect of the sync and
+    /// must never break it: on an install without the reconcile objects (or without the grants) the sync keeps
+    /// working, and the problem is reported once until it goes away.
+    /// </summary>
+    private async Task RecordSettledAsync(List<long> productIds, CancellationToken ct)
+    {
+        if (productIds.Count == 0) return;
+        try
+        {
+            await _store.MarkSyncedAsync(productIds, ct).ConfigureAwait(false);
+            if (_markFailing)
+            {
+                _markFailing = false;
+                _log.Info("Recording synced products for the reconcile works again.");
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            if (_markFailing) return;
+            _markFailing = true;
+            _log.Warn("Could not record " + productIds.Count + " synced product(s) for the nightly reconcile; syncing continues. "
+                + "Run the current sql/install.sql and create-sync-login.sql. This warning repeats only after a success.", ex);
         }
     }
 

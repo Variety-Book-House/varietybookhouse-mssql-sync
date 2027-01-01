@@ -13,6 +13,10 @@
     <ProjectReference Include="..\..\src\Vbh.Sync.Core\Vbh.Sync.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <!-- plain C#, no Windows dependency: lets the reconcile command-line parsing be tested here -->
+    <Compile Include="..\..\src\Vbh.Sync.Service\ReconcileArgs.cs" Link="ReconcileArgs.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <None Include="..\..\config\sync.config.example.json" Link="sync.config.example.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

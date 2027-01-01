@@ -12,7 +12,7 @@ internal static class Program
 {
     private const string Usage = @"VbhSync - Variety Book House product sync (MSSQL -> website)
 
-Usage: VbhSync.exe [mode] [--config <path>]
+Usage: VbhSync.exe [mode] [options] [--config <path>]
 
 Modes:
   (none)           run as the Windows service (started by the Service Control Manager)
@@ -20,6 +20,12 @@ Modes:
   --once           drain the change log once and exit
   --dry-run        one cycle with ?dryRun=1; prints what the website would do; changes nothing
   check            verify config, SQL connection, Service Broker health and the website route
+  reconcile        find products whose data differs from what was last synced (changes the triggers
+                   missed) and put them into the change log; the normal sync then sends them
+                   options: --dry-run   only report the counts, change nothing
+                            --limit <n> enqueue at most n products (default reconcile.maxEnqueue)
+                   reconcile --baseline   record the CURRENT state as ""already synced"" (enqueues nothing);
+                            run once after the website is in sync; a repeat needs --force
   protect-secret   read a secret from stdin and print its dpapi: form for sync.config.json
   install          install the Windows service (run as Administrator)
   uninstall        stop and remove the Windows service (run as Administrator)
@@ -34,6 +40,7 @@ Config defaults to sync.config.json next to VbhSync.exe.";
 
         string? configPath = null;
         string? mode = null;
+        var extra = new System.Collections.Generic.List<string>();
         for (var i = 0; i < args.Length; i++)
         {
             var a = args[i];
@@ -43,8 +50,10 @@ Config defaults to sync.config.json next to VbhSync.exe.";
                 configPath = args[++i];
             }
             else if (mode == null) mode = a.ToLowerInvariant();
-            else { Console.Error.WriteLine("Unexpected argument: " + a); return 2; }
+            else extra.Add(a);
         }
+        // Only `reconcile` takes options; everything else rejects stray arguments as before.
+        if (mode != "reconcile" && extra.Count > 0) { Console.Error.WriteLine("Unexpected argument: " + extra[0]); return 2; }
         configPath = Path.GetFullPath(configPath ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, SyncConfigLoader.DefaultFileName));
 
         try
@@ -67,6 +76,13 @@ Config defaults to sync.config.json next to VbhSync.exe.";
                     return RunOnce(configPath, dryRun: true);
                 case "check":
                     return CheckCommand.Run(configPath);
+                case "reconcile":
+                    if (!ReconcileArgs.TryParse(extra, out var reconcileArgs, out var parseError))
+                    {
+                        Console.Error.WriteLine(parseError);
+                        return 2;
+                    }
+                    return ReconcileCommand.Run(configPath, reconcileArgs);
                 case "protect-secret":
                     return ProtectSecretCommand.Run();
                 case "install":

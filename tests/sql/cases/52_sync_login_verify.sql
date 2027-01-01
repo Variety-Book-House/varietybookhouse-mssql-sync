@@ -11,4 +11,9 @@ EXEC #chk N'sync login: Product_Info is unchanged by it', @ok;
 DELETE FROM dbo.Product_Info WHERE Product_ID IN (9000000601, 9000000602, 9000000603);
 DELETE FROM dbo.VBH_Change_Log;
 DELETE FROM dbo.VBH_Change_Dead;
+SET @ok = CASE WHEN (SELECT COUNT(*) FROM dbo.VBH_Sync_Hash) > 100000
+               AND EXISTS (SELECT 1 FROM dbo.VBH_Sync_State WHERE Id = 1 AND BaselineAtUtc IS NOT NULL) THEN 1 ELSE 0 END;
+EXEC #chk N'sync login: its baseline really wrote the hash table and the state row', @ok;
+DELETE FROM dbo.VBH_Sync_Hash;
+UPDATE dbo.VBH_Sync_State SET BaselineAtUtc = NULL, LastReconcileAtUtc = NULL;
 EXEC #drain;

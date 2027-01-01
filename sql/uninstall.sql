@@ -7,9 +7,10 @@
    Stop the VbhProductSync Windows service first (sc stop VbhProductSync) and,
    if it was created, run drop-sync-login.sql (before or after; order does not matter).
 
-   Drops, in a safe order: triggers, doorbell procedure, open Broker conversations,
-   service, queue, contract, message type, then the VBH_* tables (their grants
-   disappear with them). Never touches Product_Info, Admin_Stock or any other
+   Drops, in a safe order: triggers, the reconcile and doorbell procedures, the hash view,
+   open Broker conversations, service, queue, contract, message type, then the VBH_* tables
+   (their grants disappear with them; this includes VBH_Sync_Hash, so the reconcile baseline
+   is gone and a reinstall needs a new `VbhSync.exe reconcile --baseline`). Never touches Product_Info, Admin_Stock or any other
    billing object.
 
    Idempotent: running it on a database that has nothing installed does nothing.
@@ -29,8 +30,12 @@ GO
 IF OBJECT_ID(N'dbo.trg_VBH_Admin_Stock_Sync', N'TR') IS NOT NULL DROP TRIGGER dbo.trg_VBH_Admin_Stock_Sync;
 GO
 
-/* ---- 2. Doorbell procedure --------------------------------------------- */
+/* ---- 2. Procedures and the hash view ------------------------------------ */
+IF OBJECT_ID(N'dbo.VBH_Reconcile', N'P') IS NOT NULL DROP PROCEDURE dbo.VBH_Reconcile;
+GO
 IF OBJECT_ID(N'dbo.VBH_Ring_Doorbell', N'P') IS NOT NULL DROP PROCEDURE dbo.VBH_Ring_Doorbell;
+GO
+IF OBJECT_ID(N'dbo.VBH_Product_Hash', N'V') IS NOT NULL DROP VIEW dbo.VBH_Product_Hash;
 GO
 
 /* ---- 3. End every open conversation of our service --------------------- */
@@ -70,6 +75,8 @@ GO
 IF OBJECT_ID(N'dbo.VBH_Change_Log', N'U') IS NOT NULL DROP TABLE dbo.VBH_Change_Log;
 GO
 IF OBJECT_ID(N'dbo.VBH_Change_Dead', N'U') IS NOT NULL DROP TABLE dbo.VBH_Change_Dead;
+GO
+IF OBJECT_ID(N'dbo.VBH_Sync_Hash', N'U') IS NOT NULL DROP TABLE dbo.VBH_Sync_Hash;
 GO
 IF OBJECT_ID(N'dbo.VBH_Sync_State', N'U') IS NOT NULL DROP TABLE dbo.VBH_Sync_State;
 GO

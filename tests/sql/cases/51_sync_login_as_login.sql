@@ -132,6 +132,77 @@ END TRY
 BEGIN CATCH PRINT ERROR_MESSAGE(); END CATCH
 EXEC #chk N'sync login: can ALTER QUEUE ... WITH STATUS = ON (re-enable)', @ok;
 
+-- ---- the reconcile objects (nightly reconcile job) ---------------------------------------------
+CREATE TABLE #rr (Mode varchar(10), DryRun bit, Tracked int, Missing int, Changed int, Removed int,
+                  SkippedPending int, Enqueued int, Remaining int);
+
+SET @ok = 0;
+BEGIN TRY
+    INSERT dbo.VBH_Sync_Hash (Product_ID, Hash) SELECT -9, 0x01;
+    UPDATE dbo.VBH_Sync_Hash SET Hash = 0x02 WHERE Product_ID = -9;
+    SELECT @n = COUNT(*) FROM dbo.VBH_Sync_Hash WHERE Product_ID = -9 AND Hash = 0x02;
+    DELETE FROM dbo.VBH_Sync_Hash WHERE Product_ID = -9;
+    SET @ok = CASE WHEN @n = 1 AND NOT EXISTS (SELECT 1 FROM dbo.VBH_Sync_Hash WHERE Product_ID = -9) THEN 1 ELSE 0 END;
+END TRY
+BEGIN CATCH PRINT ERROR_MESSAGE(); END CATCH
+EXEC #chk N'sync login: can SELECT, INSERT, UPDATE and DELETE rows of VBH_Sync_Hash', @ok;
+
+SET @ok = 0;
+BEGIN TRY
+    SELECT @n = COUNT(*) FROM dbo.VBH_Product_Hash WHERE Product_ID IN (9000000601, 9000000603);
+    SET @ok = CASE WHEN @n = 2 THEN 1 ELSE 0 END;
+END TRY
+BEGIN CATCH PRINT ERROR_MESSAGE(); END CATCH
+EXEC #chk N'sync login: can read the VBH_Product_Hash view', @ok;
+
+SET @ok = 0;
+BEGIN TRY
+    -- exactly what SqlChangeStore.MarkSyncedAsync runs
+    UPDATE h SET Hash = v.Hash, SyncedAtUtc = GETUTCDATE()
+      FROM dbo.VBH_Sync_Hash h JOIN dbo.VBH_Product_Hash v ON v.Product_ID = h.Product_ID
+     WHERE v.Product_ID IN (9000000601, 9000000603);
+    INSERT dbo.VBH_Sync_Hash (Product_ID, Hash)
+    SELECT v.Product_ID, v.Hash FROM dbo.VBH_Product_Hash v
+     WHERE v.Product_ID IN (9000000601, 9000000603)
+       AND NOT EXISTS (SELECT 1 FROM dbo.VBH_Sync_Hash h WHERE h.Product_ID = v.Product_ID);
+    SELECT @n = COUNT(*) FROM dbo.VBH_Sync_Hash WHERE Product_ID IN (9000000601, 9000000603);
+    SET @ok = CASE WHEN @n = 2 THEN 1 ELSE 0 END;
+END TRY
+BEGIN CATCH PRINT ERROR_MESSAGE(); END CATCH
+EXEC #chk N'sync login: can record settled hashes the way the service does', @ok;
+
+SET @ok = 0;
+BEGIN TRY
+    INSERT #rr EXEC dbo.VBH_Reconcile @Mode = 'baseline', @DryRun = 1;
+    SET @ok = CASE WHEN (SELECT Tracked FROM #rr) > 100000 THEN 1 ELSE 0 END;
+END TRY
+BEGIN CATCH PRINT ERROR_MESSAGE(); END CATCH
+EXEC #chk N'sync login: can EXECUTE dbo.VBH_Reconcile (baseline dry run)', @ok;
+DELETE FROM #rr;
+
+SET @ok = 0;
+BEGIN TRY
+    INSERT #rr EXEC dbo.VBH_Reconcile @Mode = 'baseline';
+    SELECT @n = COUNT(*) FROM dbo.VBH_Sync_Hash;
+    SET @ok = CASE WHEN @n = (SELECT Tracked FROM #rr) AND (SELECT Enqueued FROM #rr) = 0
+                    AND (SELECT COUNT(*) FROM dbo.VBH_Change_Log WHERE Product_ID IN (9000000601, 9000000603)) = 1 THEN 1 ELSE 0 END;
+END TRY
+BEGIN CATCH PRINT ERROR_MESSAGE(); END CATCH
+EXEC #chk N'sync login: can take a baseline through the procedure (and it enqueues nothing)', @ok;
+DELETE FROM #rr;
+
+SET @ok = 0;
+BEGIN TRY
+    DELETE FROM dbo.VBH_Sync_Hash WHERE Product_ID = 9000000601;   -- "never synced" again
+    INSERT #rr EXEC dbo.VBH_Reconcile;
+    SET @ok = CASE WHEN (SELECT Enqueued FROM #rr) = 1 AND (SELECT Missing FROM #rr) = 1
+                    AND EXISTS (SELECT 1 FROM dbo.VBH_Change_Log WHERE Product_ID = 9000000601 AND Source = 'P' AND Op = 'I') THEN 1 ELSE 0 END;
+END TRY
+BEGIN CATCH PRINT ERROR_MESSAGE(); END CATCH
+EXEC #chk N'sync login: the procedure enqueues into the log on its behalf (EXECUTE AS OWNER) although it has no INSERT on the log', @ok;
+DELETE FROM dbo.VBH_Change_Log WHERE Product_ID = 9000000601;   -- back to the state the next case expects
+DROP TABLE #rr;
+
 -- ---- what it must NOT be able to do ---------------------------------------------------------
 SET @ok = 0;
 BEGIN TRY UPDATE dbo.Product_Info SET Pro_MRP = 1 WHERE Product_ID = 9000000601; END TRY

@@ -11,6 +11,7 @@ public sealed class SyncConfig
     [JsonProperty("sql")] public SqlSection Sql { get; set; } = new SqlSection();
     [JsonProperty("api")] public ApiSection Api { get; set; } = new ApiSection();
     [JsonProperty("sync")] public SyncSection Sync { get; set; } = new SyncSection();
+    [JsonProperty("reconcile")] public ReconcileSection Reconcile { get; set; } = new ReconcileSection();
 
     public sealed class SqlSection
     {
@@ -38,12 +39,30 @@ public sealed class SyncConfig
         [JsonProperty("logReadLimit")] public int LogReadLimit { get; set; } = 1000;
     }
 
+    /// <summary>The nightly job that finds changes the triggers missed (see README, "Nightly reconcile").</summary>
+    public sealed class ReconcileSection
+    {
+        /// <summary>When true the service runs the job daily, but only once a baseline exists.</summary>
+        [JsonProperty("enabled")] public bool Enabled { get; set; } = true;
+        /// <summary>Local time of day, 24 h "HH:mm".</summary>
+        [JsonProperty("timeOfDay")] public string TimeOfDay { get; set; } = ReconcileOptions.DefaultTimeOfDay;
+        /// <summary>Most products one run may enqueue; the rest waits for the next run.</summary>
+        [JsonProperty("maxEnqueue")] public int MaxEnqueue { get; set; } = ReconcileOptions.DefaultMaxEnqueue;
+    }
+
     public SyncEngineOptions ToEngineOptions() => new SyncEngineOptions
     {
         BatchSize = Sync.BatchSize,
         LogReadLimit = Sync.LogReadLimit,
         MaxAttempts = Sync.MaxAttempts,
     };
+
+    public ReconcileOptions ToReconcileOptions()
+    {
+        // Validate() has already checked the time of day.
+        ReconcileOptions.TryParseTimeOfDay(Reconcile.TimeOfDay, out var tod);
+        return new ReconcileOptions { Enabled = Reconcile.Enabled, TimeOfDay = tod, MaxEnqueue = Reconcile.MaxEnqueue };
+    }
 
     public SyncLoopOptions ToLoopOptions() => new SyncLoopOptions
     {
@@ -106,6 +125,7 @@ public static class SyncConfigLoader
         cfg.Sql ??= new SyncConfig.SqlSection();
         cfg.Api ??= new SyncConfig.ApiSection();
         cfg.Sync ??= new SyncConfig.SyncSection();
+        cfg.Reconcile ??= new SyncConfig.ReconcileSection();
 
         var warnings = new List<string>();
         Validate(cfg);
@@ -132,6 +152,9 @@ public static class SyncConfigLoader
         Range(cfg.Sync.SafetyPollMinutes, 1, 1440, "sync.safetyPollMinutes");
         Range(cfg.Sync.MaxAttempts, 1, 100, "sync.maxAttempts");
         Range(cfg.Sync.LogReadLimit, 1, 2000, "sync.logReadLimit");
+        Range(cfg.Reconcile.MaxEnqueue, 1, 100000, "reconcile.maxEnqueue");
+        if (!ReconcileOptions.TryParseTimeOfDay(cfg.Reconcile.TimeOfDay, out _))
+            throw new ConfigException("reconcile.timeOfDay must be a 24-hour time such as \"03:00\"");
     }
 
     private static void Range(int value, int min, int max, string name)

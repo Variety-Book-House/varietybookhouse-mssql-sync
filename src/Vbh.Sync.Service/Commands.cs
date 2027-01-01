@@ -49,6 +49,21 @@ internal static class CheckCommand
             }
             var entries = store.ReadLogAsync(1, ct).GetAwaiter().GetResult();
             Pass("can read dbo.VBH_Change_Log");
+            try
+            {
+                var rs = store.GetStateAsync(ct).GetAwaiter().GetResult();
+                if (rs.BaselineAtUtc == null)
+                    Warn("reconcile: no baseline yet, so the nightly reconcile does not run. Run 'VbhSync.exe reconcile --baseline' once, after the website is in sync"
+                        + (cfg.Reconcile.Enabled ? "." : " (reconcile.enabled is false in the config)."));
+                else
+                    Pass("reconcile: baseline from " + rs.BaselineAtUtc.Value.ToString("yyyy-MM-dd HH:mm") + " UTC, " + rs.TrackedProducts + " products tracked, last run "
+                        + (rs.LastRunAtUtc.HasValue ? rs.LastRunAtUtc.Value.ToString("yyyy-MM-dd HH:mm") + " UTC" : "never")
+                        + (cfg.Reconcile.Enabled ? ", scheduled daily at " + cfg.Reconcile.TimeOfDay : ", disabled in the config"));
+            }
+            catch (SqlException ex)
+            {
+                Fail("reconcile objects: error " + ex.Number + ": " + ex.Message + " (run the current sql/install.sql and create-sync-login.sql)");
+            }
         }
         catch (SqlException ex)
         {
@@ -144,5 +159,51 @@ internal static class ProtectSecretCommand
             if (!char.IsControl(k.KeyChar)) sb.Append(k.KeyChar);
         }
         return sb.ToString();
+    }
+}
+
+/// <summary>
+/// `reconcile`: runs dbo.VBH_Reconcile once from the console (the same procedure the nightly job uses).
+/// It only writes to the change log (or, for --baseline, the hash table); the service or `--once` sends.
+/// </summary>
+internal static class ReconcileCommand
+{
+    public static int Run(string configPath, ReconcileArgs a)
+    {
+        using (var host = SyncHost.Create(configPath, console: true))
+        {
+            var ct = CancellationToken.None;
+            try
+            {
+                ReconcileResult r;
+                if (a.Baseline)
+                {
+                    r = host.Store.BaselineAsync(a.DryRun, a.Force, ct).GetAwaiter().GetResult();
+                    Console.WriteLine(r.ToString());
+                    if (a.DryRun) Console.WriteLine("Dry run: nothing was changed.");
+                    else Console.WriteLine("Baseline taken. From now on the nightly reconcile (and 'VbhSync.exe reconcile') report differences from this state.");
+                    return 0;
+                }
+
+                var state = host.Store.GetStateAsync(ct).GetAwaiter().GetResult();
+                if (state.BaselineAtUtc == null)
+                {
+                    Console.Error.WriteLine("There is no baseline yet. After the website is in sync with this database, run: VbhSync.exe reconcile --baseline");
+                    return 1;
+                }
+                r = host.Store.ReconcileAsync(a.Limit ?? host.Config.Reconcile.MaxEnqueue, a.DryRun, ct).GetAwaiter().GetResult();
+                Console.WriteLine(r.ToString());
+                if (a.DryRun) Console.WriteLine("Dry run: nothing was changed.");
+                else if (r.Enqueued > 0) Console.WriteLine("The rows are in the change log. A running service picks them up now; otherwise run: VbhSync.exe --once");
+                if (r.Remaining > 0) Console.WriteLine(r.Remaining + " more product(s) differ; run 'VbhSync.exe reconcile' again after these were sent.");
+                return 0;
+            }
+            catch (SqlException ex)
+            {
+                // The procedure's own refusals (baseline exists, another run is active) arrive here with a clear message.
+                Console.Error.WriteLine("reconcile failed: " + ex.Message);
+                return 1;
+            }
+        }
     }
 }

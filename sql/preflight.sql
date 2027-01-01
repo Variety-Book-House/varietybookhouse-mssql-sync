@@ -121,6 +121,8 @@ IF OBJECT_ID(N'dbo.VBH_Change_Log', N'U') IS NOT NULL
 BEGIN
     SET @warn = @warn + 1;
     PRINT N'WARN: VBH objects already exist (a previous install). install.sql is idempotent and keeps the log rows.';
+    IF OBJECT_ID(N'dbo.VBH_Reconcile', N'P') IS NULL OR OBJECT_ID(N'dbo.VBH_Sync_Hash', N'U') IS NULL
+        PRINT N'      note: this is an install from before the nightly reconcile job. install.sql will ADD the reconcile objects (nothing is removed); then re-run create-sync-login.sql and run VbhSync.exe reconcile --baseline once.';
 END
 ELSE
 BEGIN SET @pass = @pass + 1; PRINT N'PASS: no previous VBH install found'; END

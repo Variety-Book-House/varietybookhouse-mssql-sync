@@ -52,13 +52,15 @@ internal sealed class SyncHost : IDisposable
         }
         foreach (var w in loaded.Warnings) log.Warn(w);
         var cfg = loaded.Config;
-        log.Info("Config loaded from " + configPath + "; website " + cfg.Api.BaseUrl + ", batch " + cfg.Sync.BatchSize + ".");
+        log.Info("Config loaded from " + configPath + "; website " + cfg.Api.BaseUrl + ", batch " + cfg.Sync.BatchSize
+            + "; nightly reconcile " + (cfg.Reconcile.Enabled ? "at " + cfg.Reconcile.TimeOfDay + " (max " + cfg.Reconcile.MaxEnqueue + " products)" : "off") + ".");
 
         var store = new SqlChangeStore(cfg.Sql.ConnectionString);
         var listener = new BrokerListener(cfg.Sql.ConnectionString, log);
         var api = new HttpSyncApi(cfg.Api.BaseUrl, cfg.Api.ApiKey, TimeSpan.FromSeconds(cfg.Api.TimeoutSeconds));
         var engine = new SyncEngine(store, api, log, cfg.ToEngineOptions());
-        var loop = new SyncLoop(engine, listener, log, SystemClock.Instance, new Backoff(), cfg.ToLoopOptions());
+        var reconcile = new ReconcileScheduler(store, log, SystemClock.Instance, cfg.ToReconcileOptions());
+        var loop = new SyncLoop(engine, listener, log, SystemClock.Instance, new Backoff(), cfg.ToLoopOptions(), reconcile);
         return new SyncHost(log, cfg, store, listener, api, engine, loop);
     }
 

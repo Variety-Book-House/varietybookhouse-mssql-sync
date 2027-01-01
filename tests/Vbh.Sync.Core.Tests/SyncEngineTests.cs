@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -293,5 +294,128 @@ public class SyncEngineTests
         _store.Add(5, 'S', 'U');
         await Run();
         Assert.True(_api.Calls.Single().Items.Single().BarcodeShared);
+    }
+}
+
+public class SyncEngineRecordsSettledProductsTests
+{
+    private readonly FakeStore _store = new FakeStore();
+    private readonly FakeApi _api = new FakeApi();
+    private readonly ListLog _log = new ListLog();
+
+    private Task<CycleResult> Run(bool dryRun = false, int maxAttempts = 3) =>
+        new SyncEngine(_store, _api, _log, new SyncEngineOptions { BatchSize = 100, LogReadLimit = 1000, MaxAttempts = maxAttempts }).RunCycleAsync(dryRun, CancellationToken.None);
+
+    [Theory]
+    [InlineData(SyncStatuses.Updated)]
+    [InlineData(SyncStatuses.Inserted)]
+    [InlineData(SyncStatuses.SkippedUnmatched)]
+    [InlineData(SyncStatuses.SkippedAmbiguous)]
+    [InlineData(SyncStatuses.SkippedInsertDisabled)]
+    [InlineData(SyncStatuses.SkippedNoChange)]
+    [InlineData(SyncStatuses.Invalid)]
+    public async Task Products_the_website_settled_are_recorded_once(string status)
+    {
+        _store.Product(1, "A");
+        _store.Add(1, 'P', 'I');
+        _store.Add(1, 'S', 'U');
+        _api.StatusFor = _ => (status, status == SyncStatuses.Invalid ? "bad" : null);
+
+        await Run();
+
+        Assert.Equal(new long[] { 1 }, _store.MarkedIds.ToArray());   // one product, although it had two log rows
+    }
+
+    [Fact]
+    public async Task Only_the_settled_products_of_a_mixed_batch_are_recorded()
+    {
+        foreach (var id in new long[] { 1, 2, 3 }) { _store.Product(id, "B" + id); _store.Add(id, 'S', 'U'); }
+        _api.StatusFor = i => i.MssqlProductId == 1 ? (SyncStatuses.Updated, null) : i.MssqlProductId == 2 ? (SyncStatuses.Error, "db down") : (SyncStatuses.SkippedUnmatched, null);
+
+        await Run();
+
+        Assert.Equal(new long[] { 1, 3 }, _store.MarkedIds.OrderBy(x => x).ToArray());   // 2 is retried, not recorded
+    }
+
+    [Fact]
+    public async Task An_error_that_ran_out_of_attempts_is_not_recorded_so_the_reconcile_retries_it()
+    {
+        _store.Product(1, "A");
+        _store.Add(1, 'S', 'U', attempts: 2);
+        _api.StatusFor = _ => (SyncStatuses.Error, "db down");
+
+        var r = await Run();
+
+        Assert.Equal(1, r.LogRowsDeadLettered);
+        Assert.Empty(_store.Marked);
+    }
+
+    [Fact]
+    public async Task Rejected_batches_deleted_and_barcode_less_products_are_not_recorded()
+    {
+        _store.Product(1, "A"); _store.Add(1, 'S', 'U');
+        _store.Product(2, "0"); _store.Add(2, 'S', 'U');   // barcode "0": never sent
+        _store.Add(3, 'S', 'U');                           // deleted
+        _api.Responses.Enqueue(new SyncApiResponse { Outcome = ApiOutcome.BadRequest, HttpStatus = 400, Error = "bad" });
+
+        await Run();
+
+        Assert.Empty(_store.Marked);
+    }
+
+    [Theory]
+    [InlineData(ApiOutcome.Transient)]
+    [InlineData(ApiOutcome.ConfigError)]
+    public async Task Nothing_is_recorded_when_the_website_did_not_answer(ApiOutcome outcome)
+    {
+        _store.Product(1, "A"); _store.Add(1, 'S', 'U');
+        _api.Responses.Enqueue(new SyncApiResponse { Outcome = outcome, HttpStatus = 503, Error = "down" });
+
+        await Run();
+
+        Assert.Empty(_store.Marked);
+    }
+
+    [Fact]
+    public async Task A_dry_run_records_nothing()
+    {
+        _store.Product(1, "A"); _store.Add(1, 'S', 'U');
+        await Run(dryRun: true);
+        Assert.Empty(_store.Marked);
+    }
+
+    [Fact]
+    public async Task A_failure_to_record_never_breaks_the_sync_and_is_reported_once_until_it_recovers()
+    {
+        _store.Product(1, "A"); _store.Add(1, 'S', 'U');
+        _store.MarkFailure = new InvalidOperationException("Invalid object name 'dbo.VBH_Sync_Hash'");
+
+        var engine = new SyncEngine(_store, _api, _log, new SyncEngineOptions());
+        var r1 = await engine.RunCycleAsync(false, CancellationToken.None);
+        Assert.Equal(CycleOutcome.Ok, r1.Outcome);
+        Assert.Empty(_store.Log);   // the log was settled as usual
+        _store.Add(1, 'S', 'U');
+        await engine.RunCycleAsync(false, CancellationToken.None);
+        _store.Add(1, 'S', 'U');
+        await engine.RunCycleAsync(false, CancellationToken.None);
+
+        Assert.Single(_log.Lines, l => l.StartsWith("WARN") && l.Contains("nightly reconcile"));
+        Assert.DoesNotContain(_log.Lines, l => l.StartsWith("ERROR"));
+
+        _store.MarkFailure = null;
+        _store.Add(1, 'S', 'U');
+        await engine.RunCycleAsync(false, CancellationToken.None);
+        Assert.Contains(_log.Lines, l => l.StartsWith("INFO") && l.Contains("works again"));
+    }
+
+    [Fact]
+    public async Task Cancellation_while_recording_propagates()
+    {
+        _store.Product(1, "A"); _store.Add(1, 'S', 'U');
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        _store.MarkFailure = new OperationCanceledException(cts.Token);
+        var engine = new SyncEngine(_store, _api, _log, new SyncEngineOptions());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.RunCycleAsync(false, cts.Token));
     }
 }

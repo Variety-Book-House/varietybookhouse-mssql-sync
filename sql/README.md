@@ -5,8 +5,8 @@ These scripts add a change log to the billing database so the Windows service ca
 | File | What it does |
 | --- | --- |
 | `preflight.sql` | Read-only checks. Prints PASS / WARN / FAIL. Run first. |
-| `install.sql` | Enables Service Broker, creates the log, dead-letter and flag tables, the queue and service, the doorbell procedure and two triggers. Idempotent. |
-| `create-sync-login.sql` | Creates the least-privilege login `vbh_sync` for the service. Needs the password as `SyncPassword`. Idempotent. |
+| `install.sql` | Enables Service Broker, creates the log, dead-letter and flag tables, the queue and service, the doorbell procedure and two triggers, and the nightly-reconcile objects (`VBH_Sync_Hash`, the `VBH_Product_Hash` view, `VBH_Reconcile`). Idempotent; on an existing install it is an upgrade that keeps all data. |
+| `create-sync-login.sql` | Creates the least-privilege login `vbh_sync` for the service. Needs the password as `SyncPassword`. Idempotent. Re-run it after upgrading `install.sql` to grant the reconcile objects. |
 | `drop-sync-login.sql` | Removes `vbh_sync` and every grant it had. Idempotent. |
 | `uninstall.sql` | Removes everything `install.sql` created. Idempotent. |
 
@@ -77,6 +77,10 @@ sqlcmd -S <server> -E -d Variety_Book_House_DB_New -b -i uninstall.sql
 
 `uninstall.sql` drops the triggers first (billing stops writing to the log immediately), then the procedure, open Broker conversations, service, queue, contract, message type and the three `VBH_*` tables. It never touches `Product_Info`, `Admin_Stock` or any other billing object. Running it twice is harmless. It deliberately leaves Service Broker enabled: turning it off needs exclusive access again, would disconnect billing, and an enabled Broker with no queue does nothing. If you want it off anyway, close billing and run `ALTER DATABASE [Variety_Book_House_DB_New] SET DISABLE_BROKER WITH ROLLBACK IMMEDIATE;`.
 
+## Upgrading an existing install (adds the nightly reconcile)
+
+Take a backup, stop the service, run `install.sql` (no exclusive access needed when Broker is already on), then `create-sync-login.sql` again with the same `SyncPassword`, start the service and take the baseline with `VbhSync.exe reconcile --baseline`. `install.sql` adds `VBH_Sync_State.BaselineAtUtc` and `LastReconcileAtUtc`, `VBH_Sync_Hash`, the view `VBH_Product_Hash` and the procedure `VBH_Reconcile`. The log, the dead letters, the flag row and the triggers are untouched (tests prove it by upgrading a database that was turned back into the old layout). The view and procedure are ALTERed in place, never dropped, so the grants of `vbh_sync` survive later re-runs. `uninstall.sql` removes all of it, including the baseline.
+
 If anything goes wrong during install, uninstall and, as a last resort, restore the backup from step 2.
 
 ## What ENABLE_BROKER does to open connections
@@ -101,12 +105,12 @@ The triggers only see ordinary `INSERT`, `UPDATE` and `DELETE` statements. These
 - Edits to the master tables (`Publication_Master`, `Subjaect_Master`, `Author_Master`): renaming a publisher does not log the products that use it.
 - Restoring an older backup over the database (rows come back without the log knowing; Broker also turns off).
 
-The service's periodic full reconcile (`--reconcile`, nightly) compares every row with its last snapshot and catches all of these. To see whether the triggers are still enabled at any time: `SELECT name, is_disabled FROM sys.triggers WHERE name LIKE 'trg_VBH%'`.
+The nightly reconcile (`VbhSync.exe reconcile`, daily at `reconcile.timeOfDay`) compares every product's hash (`dbo.VBH_Product_Hash`) with the hash recorded when the website last answered (`dbo.VBH_Sync_Hash`) and queues the differences into the change log. It catches all of these except that it only runs once a day, and that a restored backup also needs a new baseline if the website did not go back too. To see whether the triggers are still enabled at any time: `SELECT name, is_disabled FROM sys.triggers WHERE name LIKE 'trg_VBH%'`.
 
 ## Permissions of `vbh_sync`
 
-Only: `SELECT` on `Product_Info`, `Admin_Stock`, `Publication_Master`, `Subjaect_Master`, `Author_Master`; `SELECT`, `UPDATE`, `DELETE` on `VBH_Change_Log`; `INSERT` on `VBH_Change_Dead`; `SELECT`, `UPDATE` on `VBH_Sync_State`; `RECEIVE` and `ALTER` on `VBH_Sync_Queue`. It cannot change any billing data, read the dead letters, insert into the log or alter the schema. The tests assert each of these.
+Only: `SELECT` on `Product_Info`, `Admin_Stock`, `Publication_Master`, `Subjaect_Master`, `Author_Master`; `SELECT`, `UPDATE`, `DELETE` on `VBH_Change_Log`; `INSERT` on `VBH_Change_Dead`; `SELECT`, `UPDATE` on `VBH_Sync_State`; `SELECT`, `INSERT`, `UPDATE`, `DELETE` on `VBH_Sync_Hash`; `SELECT` on the view `VBH_Product_Hash`; `EXECUTE` on `VBH_Reconcile`; `RECEIVE` and `ALTER` on `VBH_Sync_Queue`. It cannot change any billing data, read the dead letters, insert into the log itself or alter the schema: `VBH_Reconcile` runs `WITH EXECUTE AS OWNER`, so it can queue rows for the service while `vbh_sync` still has no `INSERT` on the log. The tests assert each of these.
 
 ## Tests
 
-`tests/sql/run.sh` restores a scratch database from the billing backup into a local SQL Server container, runs every script above and about 180 assertions (logging, no-ops, rollback, coalescing, failure isolation, a low-privilege billing login, the `vbh_sync` permissions, uninstall leaving nothing behind), then drops the scratch database. `tests/sql/lint-2008.sh` greps the scripts for syntax that does not exist on SQL Server 2008 R2. The container runs SQL Server 2022, so **the scripts have been linted for 2008 R2 but never executed on it**: rehearse `install.sql` on a copy of the live database (or a 2008 R2 instance) before the real install.
+`tests/sql/run.sh` restores a scratch database from the billing backup into a local SQL Server container, runs every script above and about 250 assertions (logging, no-ops, rollback, coalescing, failure isolation, the reconcile and its baseline, the upgrade from the layout before the reconcile existed, a low-privilege billing login, the `vbh_sync` permissions, uninstall leaving nothing behind), then drops the scratch database. Without a password file the runner takes the SA password from the container's own `MSSQL_SA_PASSWORD` and only ever uses it inside the container. `tests/sql/lint-2008.sh` greps the scripts for syntax that does not exist on SQL Server 2008 R2. The container runs SQL Server 2022, so **the scripts have been linted for 2008 R2 but never executed on it**: rehearse `install.sql` on a copy of the live database (or a 2008 R2 instance) before the real install.

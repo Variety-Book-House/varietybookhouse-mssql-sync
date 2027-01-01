@@ -21,6 +21,13 @@ public interface IChangeStore
 
     Task IncrementAttemptsAsync(IReadOnlyCollection<long> logIds, CancellationToken ct);
 
+    /// <summary>
+    /// Records, in dbo.VBH_Sync_Hash, the state of these products as the website has now settled it
+    /// (the current hash from dbo.VBH_Product_Hash; products that cannot be synced are ignored).
+    /// The nightly reconcile compares against these rows.
+    /// </summary>
+    Task MarkSyncedAsync(IReadOnlyCollection<long> productIds, CancellationToken ct);
+
     /// <summary>Moves log rows to dbo.VBH_Change_Dead (Attempts + 1, reason truncated to 400 chars) and deletes them from the log.</summary>
     Task MoveToDeadAsync(IReadOnlyCollection<long> logIds, string reason, CancellationToken ct);
 }

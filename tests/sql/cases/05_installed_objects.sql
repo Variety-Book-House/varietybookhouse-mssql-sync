@@ -71,3 +71,23 @@ EXEC #chk N'install: dead-letter FailedAt defaults to now', @ok;
 SELECT @n = COUNT(*) FROM dbo.VBH_Sync_State;
 SET @ok = CASE WHEN @n = 1 THEN 1 ELSE 0 END;
 EXEC #chk N'install: flag table has exactly one row (even after a second install)', @ok;
+
+-- reconcile objects (nightly reconcile job)
+SET @ok = CASE WHEN OBJECT_ID(N'dbo.VBH_Sync_Hash', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.VBH_Product_Hash', N'V') IS NOT NULL
+               AND OBJECT_ID(N'dbo.VBH_Reconcile', N'P') IS NOT NULL THEN 1 ELSE 0 END;
+EXEC #chk N'install: VBH_Sync_Hash table, VBH_Product_Hash view and VBH_Reconcile procedure exist', @ok;
+
+SET @ok = CASE WHEN COL_LENGTH(N'dbo.VBH_Sync_Hash', N'Product_ID') IS NOT NULL
+               AND COL_LENGTH(N'dbo.VBH_Sync_Hash', N'Hash') = 20
+               AND COL_LENGTH(N'dbo.VBH_Sync_Hash', N'SyncedAtUtc') IS NOT NULL
+               AND EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.VBH_Sync_Hash') AND type = 'PK') THEN 1 ELSE 0 END;
+EXEC #chk N'install: hash table has Product_ID (PK), Hash varbinary(20) and SyncedAtUtc', @ok;
+
+SET @ok = CASE WHEN EXISTS (SELECT 1 FROM sys.sql_modules WHERE object_id = OBJECT_ID(N'dbo.VBH_Reconcile')
+                              AND execute_as_principal_id = -2) THEN 1 ELSE 0 END;
+EXEC #chk N'install: reconcile proc runs WITH EXECUTE AS OWNER (so vbh_sync needs no INSERT on the log)', @ok;
+
+SET @ok = CASE WHEN COL_LENGTH(N'dbo.VBH_Sync_State', N'BaselineAtUtc') IS NOT NULL
+               AND COL_LENGTH(N'dbo.VBH_Sync_State', N'LastReconcileAtUtc') IS NOT NULL
+               AND EXISTS (SELECT 1 FROM dbo.VBH_Sync_State WHERE Id = 1) THEN 1 ELSE 0 END;
+EXEC #chk N'install: state table has BaselineAtUtc and LastReconcileAtUtc', @ok;

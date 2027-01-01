@@ -17,6 +17,8 @@ public sealed class SyncLoopOptions
 /// The long-running service loop:
 ///   start: reset Pending, health check, drain until empty;
 ///   repeat: wait for the doorbell (or the safety-poll timeout), debounce, drain until empty.
+/// After each successful drain the optional <see cref="ReconcileScheduler"/> may run the nightly reconcile
+/// (so it starts within one safety-poll interval of its scheduled time).
 /// Every exception is logged and followed by a backoff; only cancellation ends the loop.
 /// </summary>
 public sealed class SyncLoop
@@ -27,9 +29,12 @@ public sealed class SyncLoop
     private readonly IClock _clock;
     private readonly Backoff _backoff;
     private readonly SyncLoopOptions _options;
+    private readonly ReconcileScheduler? _reconcile;
 
-    public SyncLoop(ISyncEngine engine, IWakeSource wake, ISyncLog log, IClock clock, Backoff backoff, SyncLoopOptions options)
+    public SyncLoop(ISyncEngine engine, IWakeSource wake, ISyncLog log, IClock clock, Backoff backoff, SyncLoopOptions options,
+        ReconcileScheduler? reconcile = null)
     {
+        _reconcile = reconcile;
         _engine = engine;
         _wake = wake;
         _log = log;
@@ -68,6 +73,14 @@ public sealed class SyncLoop
                     }
                     _backoff.Reset();
                     needDrain = false;
+                }
+
+                // Idle and fully drained: the only moment the nightly reconcile may start, so it never overlaps
+                // a drain. It only appends to the change log; if it did, drain those rows right away.
+                if (_reconcile != null && await _reconcile.TryRunIfDueAsync(ct).ConfigureAwait(false))
+                {
+                    needDrain = true;
+                    continue;
                 }
 
                 var woke = await _wake.WaitForWakeAsync(_options.SafetyPoll, ct).ConfigureAwait(false);

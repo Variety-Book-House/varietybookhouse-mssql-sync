@@ -71,6 +71,18 @@ internal sealed class FakeStore : IChangeStore
         return Task.CompletedTask;
     }
 
+    /// <summary>Product ids passed to MarkSyncedAsync, one list per call.</summary>
+    public List<List<long>> Marked { get; } = new List<List<long>>();
+    public Exception? MarkFailure { get; set; }
+    public IEnumerable<long> MarkedIds => Marked.SelectMany(m => m);
+
+    public Task MarkSyncedAsync(IReadOnlyCollection<long> productIds, CancellationToken ct)
+    {
+        Marked.Add(productIds.ToList());
+        if (MarkFailure != null) throw MarkFailure;
+        return Task.CompletedTask;
+    }
+
     public Task MoveToDeadAsync(IReadOnlyCollection<long> logIds, string reason, CancellationToken ct)
     {
         Writes++;
@@ -134,4 +146,35 @@ internal sealed class ReverseProtector : ISecretProtector
 {
     public string Protect(string plaintext) => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(new string(plaintext.Reverse().ToArray())));
     public string Unprotect(string protectedBase64) => new string(System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(protectedBase64)).Reverse().ToArray());
+}
+
+internal sealed class FakeReconcileStore : IReconcileStore
+{
+    public ReconcileState State { get; set; } = new ReconcileState();
+    public Func<ReconcileResult> OnReconcile { get; set; } = () => new ReconcileResult { Enqueued = 0 };
+    public Exception? StateFailure { get; set; }
+    public Exception? ReconcileFailure { get; set; }
+    public int StateReads, Reconciles, Baselines;
+    public List<int> MaxEnqueues { get; } = new List<int>();
+
+    public Task<ReconcileState> GetStateAsync(CancellationToken ct)
+    {
+        StateReads++;
+        if (StateFailure != null) throw StateFailure;
+        return Task.FromResult(State);
+    }
+
+    public Task<ReconcileResult> ReconcileAsync(int maxEnqueue, bool dryRun, CancellationToken ct)
+    {
+        Reconciles++;
+        MaxEnqueues.Add(maxEnqueue);
+        if (ReconcileFailure != null) throw ReconcileFailure;
+        return Task.FromResult(OnReconcile());
+    }
+
+    public Task<ReconcileResult> BaselineAsync(bool dryRun, bool force, CancellationToken ct)
+    {
+        Baselines++;
+        return Task.FromResult(new ReconcileResult { Mode = "baseline" });
+    }
 }

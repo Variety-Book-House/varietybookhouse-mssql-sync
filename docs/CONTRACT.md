@@ -26,6 +26,8 @@ Body: `{ "items": [ ... ] }`, 1 to 200 items (the service sends `sync.batchSize`
 | `publisher` | string | `created` only | `Publication_Master.Publication` via `Publication_Id` |
 | `subject` | string | `created` only | `Subjaect_Master.Subjaect` via `Subjaect_Id` |
 
+Rows that the nightly reconcile puts into the log look exactly like trigger rows, so the website sees no difference: a product with no stored hash is logged `(P, I)` and sent as `created`; a product whose hash differs is logged `(P, U)` and sent as `updated` (stock only). The reconcile adds no field, route or status; it only decides which products enter the log (see the README, "Nightly reconcile").
+
 Text values `NA`, `N/A` (any case) and blank are left out. Deleted MSSQL products are never sent. The website changes **only stock** on products it already has, so `updated` items carry nothing else.
 
 ## Response (HTTP 200)
@@ -59,6 +61,7 @@ Text values `NA`, `N/A` (any case) and blank are left out. Deleted MSSQL product
 
 Other rules:
 
+- After a chunk is processed, the products whose answer settled them (`updated`, `inserted`, any `skipped_*`, and `invalid`) get their current hash written to `dbo.VBH_Sync_Hash`, which is what the reconcile compares against. Products dead-lettered after repeated `error` answers, rejected chunks (400/413/422) and dry runs record nothing. A failure to record never fails the cycle.
 - Log rows are deleted or moved only after the response for their chunk is processed, and only by `LogId`. Rows that the triggers log while a request is in flight stay for the next cycle.
 - Products with no `Product_Info` row (deleted) and products with an empty or `0` barcode are not sent. Their log rows are deleted straight away.
 - A dry run (`--dry-run`) sends `?dryRun=1` and changes nothing in MSSQL.

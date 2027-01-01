@@ -12,6 +12,8 @@ SELECT @n = COUNT(*) FROM sys.service_contracts WHERE name LIKE N'//VBH/%';
 SET @ok = CASE WHEN @n = 0 THEN 1 ELSE 0 END;  EXEC #chk N'uninstall: contract gone', @ok;
 SELECT @n = COUNT(*) FROM sys.service_message_types WHERE name LIKE N'//VBH/%';
 SET @ok = CASE WHEN @n = 0 THEN 1 ELSE 0 END;  EXEC #chk N'uninstall: message type gone', @ok;
+SELECT @n = COUNT(*) FROM sys.views WHERE name LIKE N'VBH[_]%';
+SET @ok = CASE WHEN @n = 0 THEN 1 ELSE 0 END;  EXEC #chk N'uninstall: no VBH views left', @ok;
 SELECT @n = COUNT(*) FROM sys.procedures WHERE name LIKE N'VBH[_]%';
 SET @ok = CASE WHEN @n = 0 THEN 1 ELSE 0 END;  EXEC #chk N'uninstall: no VBH procedures left', @ok;
 SELECT @n = COUNT(*) FROM sys.objects WHERE name LIKE N'%VBH[_]%' AND type NOT IN ('S', 'IT');
